@@ -5,6 +5,7 @@ LabGodai is an umbrella project for simulators of each of the five elements. Fir
 
 ## LabFire
 
+![LabFire — dragon breathing fire on the rock target](docs/images/labfire.jpg)
 
 LabFire is a Metal port of **AnyFire** ([AnyFire](https://github.com/alan-araya/AnyFire), MIT, Copyright (c) 2026 Alan Araya) to [LabGL](https://codeberg.org/meshula/LabGL). The port recreates the real-time 3D fire simulation in cpp, labfx, and native Metal compute and redner shaders. Included are the GPU fluid/combustion solver, volumetric raymarch, canonical LabFx post-processing, GPU embers, burnable targets, procedural dragon and night world, informational HUD and live tunables panel.
 
