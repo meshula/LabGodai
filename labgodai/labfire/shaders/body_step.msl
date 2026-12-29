@@ -1,0 +1,100 @@
+// Burnable heat / melt / burn step (port of shaders/compute/body_step.comp).
+// Slot map: BodyParams buffer(1); Static SSBO binding 1 -> buffer(2);
+// Adjacency SSBO binding 2 -> buffer(3); base_normal_tex texture 3;
+// state_src texture 4; gas_tex texture 5; state_dst image 6; body_vol texture 7.
+
+kernel void compute_main(constant BodyParams& R [[buffer(1)]],
+                         device const float4* base_jitter [[buffer(2)]],
+                         device const int* nb [[buffer(3)]],
+                         texture2d<float> base_normal_tex [[texture(3)]],
+                         sampler base_normal_smp [[sampler(3)]],
+                         texture2d<float> state_src [[texture(4)]],
+                         sampler state_src_smp [[sampler(4)]],
+                         texture3d<float> gas_tex [[texture(5)]],
+                         sampler gas_smp [[sampler(5)]],
+                         texture2d<float, access::write> state_dst [[texture(6)]],
+                         texture3d<float> body_vol [[texture(7)]],
+                         sampler body_vol_smp [[sampler(7)]],
+                         uint3 gid [[thread_position_in_grid]])
+{
+    int2 px = int2(gid.xy);
+    int i = px.y * B_TEX_W + px.x;
+    if (px.x >= B_TEX_W || i >= B_COUNT) return;
+
+    float4 st = state_src.read(uint2(px), 0);
+    float h = st.x;
+    float m = st.y;
+    float b = st.z;
+    float4 bj = base_jitter[i];
+    int part = body_part_of(bj.w);
+    float jitter = body_jitter_of(bj.w);
+    float3 n = base_normal_tex.read(uint2(px), 0).xyz;
+    float3 p = body_displaced(R, bj.xyz, n, m, part);
+
+    float conduct = R.part[part * 4 + 0].x;
+    float absorb = R.part[part * 4 + 0].y;
+    float coolBase = R.part[part * 4 + 0].z;
+    float coolRad = R.part[part * 4 + 0].w;
+    float heatMax = R.part[part * 4 + 1].x;
+    float meltPoint = R.part[part * 4 + 1].y;
+    float meltRate = R.part[part * 4 + 1].z;
+    float ignite = R.part[part * 4 + 2].x;
+    float burnHeat = R.part[part * 4 + 2].y;
+    float burnRate = R.part[part * 4 + 2].z;
+    float convect = R.part[part * 4 + 3].x;
+    float jetGain = R.part[part * 4 + 3].y;
+    float contactK = R.part[part * 4 + 3].w;
+
+    float dt = R.mouth.w;
+    float impact = R.jet.w;
+    float finish = R.misc.y;
+
+    // Conduction: relax toward the average of the ring neighbours.
+    float sum = 0.0f;
+    int count = nb[i * BODY_NB_STRIDE + BODY_NB_MAX];
+    for (int k = 0; k < count; ++k) {
+        int ni = nb[i * BODY_NB_STRIDE + k];
+        sum += state_src.read(uint2(body_texel_of(ni, B_TEX_W)), 0).x;
+    }
+    h += (sum / float(max(count, 1)) - h) * min(1.0f, dt * conduct);
+
+    // Contact with the nearest vertex of another part.
+    int contact = nb[i * BODY_NB_STRIDE + BODY_NB_MAX + 1] - 1;
+    if (contact >= 0 && contactK > 0.0f) {
+        float other = state_src.read(uint2(body_texel_of(contact, B_TEX_W)), 0).x;
+        h += (other - st.x) * min(1.0f, dt * contactK);
+    }
+
+    if (impact > 0.01f && m < 1.0f) {
+        h += impact * body_jet_hit(R, part, body_vol, body_vol_smp, p, n,
+                                   R.misc.x) *
+             absorb * jetGain * jitter * dt;
+    }
+
+    // Surrounding flames heat the skin from hot gas just outside it.
+    if (convect > 0.0f && m < 1.0f) {
+        h += convect * absorb *
+             max(body_gas_at(R, gas_tex, gas_smp, p, n) * 0.85f - h, 0.0f) * dt;
+    }
+
+    if (ignite > 0.0f) {
+        if (h > ignite && m < 0.98f) {
+            b = min(1.0f, b + dt * 1.4f);
+        } else {
+            b = max(0.0f, b - dt * (m >= 0.98f ? 0.6f : 0.35f));
+        }
+        h += b * burnHeat * dt;
+        m = min(1.0f, m + b * burnRate * jitter * dt);
+    }
+
+    h -= h * (coolBase + coolRad * h) * dt * (1.0f - impact * 0.75f);
+    h = clamp(h, 0.0f, heatMax);
+
+    if (meltPoint < 9.0f && h > meltPoint && m < 1.0f) {
+        m = min(1.0f, m + (h - meltPoint) * meltRate * jitter * dt + finish * dt);
+    } else if (finish > 0.0f && m < 1.0f) {
+        m = min(1.0f, m + finish * dt);
+    }
+
+    state_dst.write(float4(h, m, b, max(st.w, h)), uint2(px));
+}

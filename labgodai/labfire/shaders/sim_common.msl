@@ -1,0 +1,302 @@
+// LabFire shared simulation MSL snippets (t-fire-data-contract §7 port of
+// reference shaders/compute/inc/sim_common.glslinc).
+//
+// Included after <metal_stdlib>/using namespace metal and after the per-kernel
+// feature defines (USE_NOISE, USE_BODY, USE_BEAM, USE_LUT, USE_GAS_BACK, MAC).
+// Every kernel that uses P declares:
+//   constant SimParams& P [[buffer(1)]]
+// and passes P/texture/sampler explicitly to these device helpers. Sampled
+// textures use linear clamp, except noise_tex which is bound with the noise
+// field's linear-repeat sampler. Exact texel fetches use texture.read().
+
+struct SimParams {
+    float4 box_min;      // xyz · w = dt
+    float4 box_size;     // xyz · w = time
+    float4 mouth;        // xyz · w = jet reach (m)
+    float4 jet_dir;      // xyz · w = jet speed (m/s)
+    float4 jet;          // front, tail, mouth radius, target radius
+    float4 burn;         // impact, fuel_rich, burn_rate, heat
+    float4 smoke;        // soot_yield, expansion, cool, soot_fade
+    float4 force;        // buoyancy, weight, drag, wind
+    float4 force2;       // push, confine, subgrid, viscosity
+    float4 force3;       // turbulence, wrap, body front radius, body smoke
+    float4 body_min;     // body volume min xyz · w = LUT_TMAX
+    float4 body_size;    // body volume size xyz · w = solid margin (m)
+    float4 body_center;  // obstacle center xyz · w = mouth smoke
+    float4 body_mat;     // bounce, fuel, soot, active (0/1)
+    float4 moon_dir;     // xyz
+    float4 wind_dir;     // xyz
+    float4 scene;        // tile width (m; 0 = single box), noise freq,
+                         // noise rate, body scale
+};
+
+#define BOX_MIN      (P.box_min.xyz)
+#define BOX_SIZE     (P.box_size.xyz)
+#define DT           (P.box_min.w)
+#define TIME         (P.box_size.w)
+#define MOUTH        (P.mouth.xyz)
+#define JET_REACH    (P.mouth.w)
+#define JET_DIR      (P.jet_dir.xyz)
+#define JET_SPEED    (P.jet_dir.w)
+#define JET_FRONT    (P.jet.x)
+#define JET_TAIL     (P.jet.y)
+#define JET_R0       (P.jet.z)
+#define JET_R1       (P.jet.w)
+#define IMPACT       (P.burn.x)
+#define FUEL_RICH    (P.burn.y)
+#define BURN_RATE    (P.burn.z)
+#define HEAT         (P.burn.w)
+#define SOOT_YIELD   (P.smoke.x)
+#define EXPANSION    (P.smoke.y)
+#define COOL         (P.smoke.z)
+#define SOOT_FADE    (P.smoke.w)
+#define BUOYANCY     (P.force.x)
+#define WEIGHT       (P.force.y)
+#define DRAG         (P.force.z)
+#define WIND         (P.force.w)
+#define PUSH         (P.force2.x)
+#define CONFINE      (P.force2.y)
+#define SUBGRID      (P.force2.z)
+#define VISCOSITY    (P.force2.w)
+#define TURBULENCE   (P.force3.x)
+#define WRAP         (P.force3.y)
+#define BODY_FRONT   (P.force3.z)
+#define BODY_SMOKE   (P.force3.w)
+#define BODY_MIN     (P.body_min.xyz)
+#define LUT_TMAX     (P.body_min.w)
+#define BODY_SIZE    (P.body_size.xyz)
+#define BODY_MARGIN  (P.body_size.w)
+#define BODY_CENTER  (P.body_center.xyz)
+#define MOUTH_SMOKE  (P.body_center.w)
+#define BODY_BOUNCE  (P.body_mat.x)
+#define BODY_FUEL    (P.body_mat.y)
+#define BODY_SOOT    (P.body_mat.z)
+#define BODY_ACTIVE  (P.body_mat.w > 0.5)
+#define MOON_DIR     (P.moon_dir.xyz)
+#define WIND_DIR     (P.wind_dir.xyz)
+#define TILE_W       (P.scene.x)
+#define NOISE_FREQ   (P.scene.y)
+#define NTIME        (TIME * P.scene.z)
+#define BODY_SCALE   (P.scene.w)
+
+#define PI 3.14159265358979
+#define TAU 6.28318530717959
+#define ACTIVE 0.02
+
+// MSL has no GLSL mod() for float; this matches mod(x,y) for y > 0.
+inline float gmod(float x, float y)
+{
+    return x - y * floor(x / y);
+}
+
+// smoothstep accepting inverted edges (GLSL native is undefined for e0 >= e1).
+inline float sstep(float e0, float e1, float x)
+{
+    float t = clamp((x - e0) / (e1 - e0), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+// 0 near the open faces of the box/tile; the floor stays closed.
+inline float sponge(constant SimParams& P, float3 uvw)
+{
+    float x = TILE_W > 0.0 ? fract(uvw.x * BOX_SIZE.x / TILE_W) : uvw.x;
+    return sstep(0.0, 0.07,
+                 min(min(x, 1.0 - x),
+                     min(min(uvw.z, 1.0 - uvw.z), 1.0 - uvw.y)));
+}
+
+inline float extinction(float4 s)
+{
+    return s.x * 1.9 + s.y * 0.4;
+}
+
+#ifdef USE_NOISE
+// rgb = divergence-free vector field · a = scalar fBm
+inline float3 flow(constant SimParams& P, texture3d<float> noise_tex,
+                   sampler noise_smp, float3 w, float period, float3 shift)
+{
+    return noise_tex.sample(noise_smp, w * NOISE_FREQ / period + shift,
+                            level(0.0)).xyz * 2.0 - 1.0;
+}
+
+inline float noise_a(constant SimParams& P, texture3d<float> noise_tex,
+                     sampler noise_smp, float3 p)
+{
+    return noise_tex.sample(noise_smp, p, level(0.0)).a;
+}
+#endif
+
+#ifdef USE_LUT
+inline float lut_r(constant SimParams& P, texture3d<float> lut_tex,
+                   sampler lut_smp, float T)
+{
+    return lut_tex.sample(lut_smp, float3(T / LUT_TMAX, 0.5, 0.5),
+                          level(0.0)).r;
+}
+#endif
+
+#ifdef USE_BODY
+inline float3 body_tiled(constant SimParams& P, float3 w)
+{
+    if (TILE_W > 0.0)
+        w.x = BOX_MIN.x + gmod(w.x - BOX_MIN.x, TILE_W);
+    return w;
+}
+
+inline float4 body_sample(constant SimParams& P, texture3d<float> body_tex,
+                          sampler body_smp, float3 w)
+{
+    if (!(P.body_mat.w > 0.5))
+        return float4(9.0, 0.0, 0.0, 0.0);
+    w = body_tiled(P, w);
+    float3 uvw = (w - BODY_MIN) / BODY_SIZE;
+    float4 v = body_tex.sample(body_smp, clamp(uvw, float3(0.0), float3(1.0)),
+                               level(0.0));
+    float3 out_of = max(max(BODY_MIN - w, w - (BODY_MIN + BODY_SIZE)),
+                        float3(0.0));
+    v.r += length(out_of);
+    return v;
+}
+
+// Distance (m) to obstacle surface including solid margin; negative inside.
+inline float body_sd(constant SimParams& P, texture3d<float> body_tex,
+                     sampler body_smp, float3 w)
+{
+    return body_sample(P, body_tex, body_smp, w).r - BODY_MARGIN;
+}
+
+// Surface normal from the signed-distance volume gradient.
+inline float3 body_normal(constant SimParams& P, texture3d<float> body_tex,
+                          sampler body_smp, float3 w)
+{
+    float3 e = BODY_SIZE / 64.0;
+    float3 g = float3(
+        body_sample(P, body_tex, body_smp, w + float3(e.x, 0.0, 0.0)).r -
+            body_sample(P, body_tex, body_smp, w - float3(e.x, 0.0, 0.0)).r,
+        body_sample(P, body_tex, body_smp, w + float3(0.0, e.y, 0.0)).r -
+            body_sample(P, body_tex, body_smp, w - float3(0.0, e.y, 0.0)).r,
+        body_sample(P, body_tex, body_smp, w + float3(0.0, 0.0, e.z)).r -
+            body_sample(P, body_tex, body_smp, w - float3(0.0, 0.0, e.z)).r) / e;
+    float len = length(g);
+    if (len > 1e-5) return g / len;
+    float3 d = body_tiled(P, w) - BODY_CENTER;
+    float dl = length(d);
+    return dl > 1e-5 ? d / dl : float3(0.0, 1.0, 0.0);
+}
+#endif
+
+#ifdef USE_NOISE
+// Smoke leaking from the mouth after the breath stops.
+inline float mouth_puff(constant SimParams& P, texture3d<float> noise_tex,
+                        sampler noise_smp, float3 w)
+{
+    float3 d = w - (MOUTH + JET_DIR * 0.2);
+    float blob = exp(-dot(d, d) / (0.15 * 0.15));
+    float wisp = noise_a(P, noise_tex, noise_smp,
+                         w * 1.7 + float3(TIME * 0.33, TIME * -0.55, 0.2));
+    return blob * MOUTH_SMOKE * (0.25 + wisp * 1.2);
+}
+#endif
+
+#ifdef USE_BEAM
+struct BeamResult {
+    float core;
+    float pulse;
+    float t;
+};
+
+// The breath: a cone from the mouth to the rock that meanders and breathes.
+inline BeamResult beam_at(constant SimParams& P, texture3d<float> noise_tex,
+                          sampler noise_smp, float3 w)
+{
+    BeamResult r;
+    float along = dot(w - MOUTH, JET_DIR);
+    r.t = clamp(along / JET_REACH, 0.0, 1.0);
+    float3 wob = (noise_tex.sample(noise_smp,
+                                   float3(r.t * 0.12, TIME * 0.05, 0.3),
+                                   level(0.0)).xyz - 0.5) * r.t * 1.5;
+    float3 axis = MOUTH + JET_DIR * clamp(along, 0.0, JET_REACH) + wob;
+    float licks = noise_a(P, noise_tex, noise_smp,
+                          float3(r.t * 0.6 - TIME * 0.55, TIME * 0.12, 0.5)) *
+                      1.3 + 0.35;
+    float radius = mix(JET_R0, JET_R1, r.t) * licks;
+    float gate = sstep(-0.05, 0.2, along) *
+                 sstep(JET_FRONT, JET_FRONT - 1.3, along) *
+                 sstep(JET_TAIL - 0.9, JET_TAIL, along);
+    r.core = (1.0 - sstep(radius * 0.3, radius, length(w - axis))) * gate;
+    r.pulse = noise_a(P, noise_tex, noise_smp,
+                      float3(r.t * 0.4 - TIME * 0.4, 0.2, 0.7)) * 1.6;
+    return r;
+}
+#endif
+
+#if defined(USE_BEAM) && defined(USE_BODY)
+// 1 when the path from w back to the mouth plane is unobstructed, 0 when it
+// passes through solid (sphere tracing over the body SDF).
+inline float jet_clear(constant SimParams& P, texture3d<float> body_tex,
+                       sampler body_smp, float3 w)
+{
+    if (!(P.body_mat.w > 0.5)) return 1.0;
+    float len = dot(w - MOUTH, JET_DIR);
+    float t = 0.0;
+    for (int i = 0; i < 40; ++i) {
+        if (t >= len) return 1.0;
+        float s = body_sd(P, body_tex, body_smp, w - JET_DIR * t);
+        if (s < 0.0) return 0.0;
+        t += max(s, 0.01);
+    }
+    return 1.0;
+}
+#endif
+
+// Velocity at any point of the box: centered grid (one sample) or staggered
+// MAC grid (each component stored on its x-/y-/z- face, half-cell shifted).
+#ifdef MAC
+inline float3 vel_at(texture3d<float> vel_field, sampler vel_smp, float3 uvw)
+{
+    float3 ts = float3(float(vel_field.get_width()),
+                       float(vel_field.get_height()),
+                       float(vel_field.get_depth()));
+    float3 o = 0.5 / ts;
+    float3 v;
+    v.x = vel_field.sample(vel_smp, uvw + float3(o.x, 0.0, 0.0),
+                           level(0.0)).x;
+    v.y = vel_field.sample(vel_smp, uvw + float3(0.0, o.y, 0.0),
+                           level(0.0)).y;
+    v.z = vel_field.sample(vel_smp, uvw + float3(0.0, 0.0, o.z),
+                           level(0.0)).z;
+    return v;
+}
+#else
+inline float3 vel_at(texture3d<float> vel_field, sampler vel_smp, float3 uvw)
+{
+    return vel_field.sample(vel_smp, uvw, level(0.0)).xyz;
+}
+#endif
+
+// RK2 backward trace in uvw; scale converts m/s to uvw per step.
+inline float3 backtrace(texture3d<float> vel_field, sampler vel_smp,
+                        float3 uvw, float3 scale)
+{
+    float3 v1 = vel_at(vel_field, vel_smp, uvw);
+    float3 v2 = vel_at(vel_field, vel_smp, uvw - v1 * scale * 0.5);
+    return uvw - v2 * scale;
+}
+
+#if defined(USE_GAS_BACK) && defined(USE_NOISE)
+// Same plus sub-grid turbulence: fast gas tears, calm gas stays smooth.
+inline float3 gas_back(constant SimParams& P, texture3d<float> noise_tex,
+                       sampler noise_smp, texture3d<float> vel_field,
+                       sampler vel_smp, float3 uvw)
+{
+    float3 scale = DT / BOX_SIZE;
+    float3 w = uvw * BOX_SIZE;
+    float3 fine = flow(P, noise_tex, noise_smp, w, 4.5,
+                       float3(NTIME * 0.09)) +
+                  flow(P, noise_tex, noise_smp, w.zxy, 2.3,
+                       float3(NTIME * -0.13)) * 0.7;
+    float amp = (length(vel_field.sample(vel_smp, uvw, level(0.0)).xyz) * 0.06 +
+                 0.15) * SUBGRID;
+    return backtrace(vel_field, vel_smp, uvw, scale) - fine * amp * scale;
+}
+#endif

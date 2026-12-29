@@ -1,0 +1,37 @@
+// Temporal resolve (port of shaders/compute/volume_resolve.comp).
+// Blends the current raymarch with history clamped to the current 3x3
+// neighborhood. Slot map: params buffer(1); raw 0/0; history 1/1; dst image 2.
+kernel void compute_main(constant VolumeParams& V [[buffer(1)]],
+                         texture2d<float> raw_tex [[texture(0)]],
+                         sampler raw_smp [[sampler(0)]],
+                         texture2d<float> history_tex [[texture(1)]],
+                         sampler history_smp [[sampler(1)]],
+                         texture2d<float, access::write> dst [[texture(2)]],
+                         uint3 gid [[thread_position_in_grid]])
+{
+    uint W = dst.get_width();
+    uint H = dst.get_height();
+    if (gid.x >= W || gid.y >= H || gid.z != 0) return;
+
+    int2 c = int2(int(gid.x), int(gid.y));
+    int2 size = int2(int(W), int(H));
+    int2 top = size - 1;
+    float2 fsize = float2(float(W), float(H));
+    float2 curUv = (float2(float(c.x), float(c.y)) + 0.5f) / fsize;
+    float4 cur = raw_tex.sample(raw_smp, curUv, level(0.0));
+    float4 mn = cur;
+    float4 mx = cur;
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            if (x == 0 && y == 0) continue;
+            int2 p = clamp(c + int2(x, y), int2(0), top);
+            float2 puv = (float2(float(p.x), float(p.y)) + 0.5f) / fsize;
+            float4 n = raw_tex.sample(raw_smp, puv, level(0.0));
+            mn = min(mn, n);
+            mx = max(mx, n);
+        }
+    }
+    float4 hist = history_tex.sample(history_smp, curUv, level(0.0));
+    float4 outv = mix(cur, clamp(hist, mn, mx), V.look2.w);
+    dst.write(outv, uint2(gid.x, gid.y));
+}

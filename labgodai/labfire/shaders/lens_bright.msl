@@ -1,0 +1,27 @@
+// Lens pass 1 (port of shaders/compute/lens_bright.comp): extracts only bright
+// HDR fire into a quarter-resolution streak source.
+// Slot map: sceneCopy 0/0; resolved volume 1/1; dst image 2 (2D).
+constant float LENS_THRESHOLD = 3.0f;
+
+kernel void compute_main(texture2d<float> scene_tex [[texture(0)]],
+                         sampler scene_smp [[sampler(0)]],
+                         texture2d<float> vol_tex [[texture(1)]],
+                         sampler vol_smp [[sampler(1)]],
+                         texture2d<float, access::write> dst [[texture(2)]],
+                         uint3 gid [[thread_position_in_grid]])
+{
+    uint W = dst.get_width();
+    uint H = dst.get_height();
+    if (gid.x >= W || gid.y >= H || gid.z != 0) return;
+    float2 texel = 1.0f / float2(float(W), float(H));
+    float2 uv = (float2(float(gid.x), float(gid.y)) + 0.5f) * texel;
+    float3 sum = float3(0.0f);
+    for (int i = 0; i < 4; ++i) {
+        float2 at = uv + (float2(float(i & 1), float(i >> 1)) - 0.5f) * texel * 0.5f;
+        float4 vol = vol_tex.sample(vol_smp, at, level(0.0));
+        float3 hdr = scene_tex.sample(scene_smp, at, level(0.0)).rgb * vol.a + vol.rgb;
+        float peak = max(max(hdr.r, hdr.g), hdr.b);
+        sum += hdr * (max(peak - LENS_THRESHOLD, 0.0f) / max(peak, 1.0e-4f));
+    }
+    dst.write(float4(min(sum * 0.25f, float3(24.0f)), 1.0f), uint2(gid.x, gid.y));
+}

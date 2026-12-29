@@ -1,0 +1,41 @@
+// Lava/ember drip instances (unshaded reference drip_color, HDR linear).
+#include <metal_stdlib>
+using namespace metal;
+
+struct DripVertIn {
+    float4 a_position [[attribute(0)]];
+    float4 a_color    [[attribute(1)]];
+    float2 a_texcoord [[attribute(2)]];
+    float3 a_normal   [[attribute(3)]];
+    float4 a_tangent  [[attribute(4)]];
+};
+
+struct DripBuiltins {
+    float4x4 u_modelview;
+    float4x4 u_projection;
+    float4x4 u_modelviewProjection;
+    float3x3 u_normalMatrix;
+};
+
+struct DripUniforms {
+    float4 u_dripColor;
+};
+
+struct DripVOut {
+    float4 pos [[position]];
+};
+
+vertex DripVOut vert_main(DripVertIn in [[stage_in]],
+                          constant DripBuiltins& B [[buffer(3)]])
+{
+    DripVOut o;
+    float4 clip = B.u_modelviewProjection * float4(in.a_position.xyz, 1.0f);
+    clip.z = 0.5f * clip.z + 0.5f * clip.w;
+    o.pos = clip;
+    return o;
+}
+
+fragment float4 frag_main(constant DripUniforms& U [[buffer(2)]])
+{
+    return float4(U.u_dripColor.rgb, 1.0f);
+}

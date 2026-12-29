@@ -1,0 +1,36 @@
+// Directional moon shadow map caster pass: writes light-space depth [0,1]
+// into an RGBA16F target (plus a depth attachment for nearest-surface
+// resolution). Uniforms (buffer(2), first-set order): u_lightVP, u_model.
+#include <metal_stdlib>
+using namespace metal;
+
+struct ShadowVertIn {
+    float4 a_position [[attribute(0)]];
+};
+
+struct ShadowUniforms {
+    float4x4 u_lightVP;
+    float4x4 u_model;
+};
+
+struct ShadowVOut {
+    float4 pos [[position]];
+    float depth;
+};
+
+vertex ShadowVOut vert_main(ShadowVertIn in [[stage_in]],
+                            constant ShadowUniforms& U [[buffer(2)]])
+{
+    ShadowVOut o;
+    float4 wp = U.u_model * float4(in.a_position.xyz, 1.0f);
+    float4 clip = U.u_lightVP * wp;
+    clip.z = 0.5f * clip.z + 0.5f * clip.w;
+    o.pos = clip;
+    o.depth = clip.z / max(clip.w, 1.0e-6f);
+    return o;
+}
+
+fragment float4 frag_main(ShadowVOut in [[stage_in]])
+{
+    return float4(clamp(in.depth, 0.0f, 1.0f), 0.0f, 0.0f, 1.0f);
+}

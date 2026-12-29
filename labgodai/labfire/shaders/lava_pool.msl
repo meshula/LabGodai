@@ -1,0 +1,90 @@
+// Lava / ember / molten-metal pool (port of shaders/spatial/lava_pool.gdshader).
+// Drawn as a world-space quad at y=0.025 with alpha blend and no depth write.
+#include <metal_stdlib>
+using namespace metal;
+
+struct PoolVertIn {
+    float4 a_position [[attribute(0)]];
+    float4 a_color    [[attribute(1)]];
+    float2 a_texcoord [[attribute(2)]];
+    float3 a_normal   [[attribute(3)]];
+    float4 a_tangent  [[attribute(4)]];
+};
+
+struct PoolBuiltins {
+    float4x4 u_modelview;
+    float4x4 u_projection;
+    float4x4 u_modelviewProjection;
+    float3x3 u_normalMatrix;
+};
+
+struct PoolUniforms {
+    float4 u_poolParams; // x pool_heat, y fire_time, zw unused
+};
+
+struct PoolVOut {
+    float4 pos [[position]];
+    float2 uv;
+    float3 world;
+};
+
+vertex PoolVOut vert_main(PoolVertIn in [[stage_in]],
+                          constant PoolBuiltins& B [[buffer(3)]])
+{
+    PoolVOut o;
+    float4 clip = B.u_modelviewProjection * float4(in.a_position.xyz, 1.0f);
+    clip.z = 0.5f * clip.z + 0.5f * clip.w;
+    o.pos = clip;
+    o.uv = in.a_texcoord;
+    o.world = in.a_position.xyz;
+    return o;
+}
+
+static float pSstep(float e0, float e1, float x)
+{
+    float t = clamp((x - e0) / (e1 - e0), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+static float pNoise(float3 p, texture3d<float> noise, sampler smp)
+{
+    return noise.sample(smp, p, level(0.0f)).a;
+}
+
+static float3 pLutRgb(float t, texture3d<float> lut, sampler smp)
+{
+    return lut.sample(smp, float3(t / 2.0f, 0.5f, 0.5f), level(0.0f)).rgb;
+}
+
+static float2 pCrust(float2 xz, float time, texture3d<float> noise, sampler smp)
+{
+    float3 flow = float3(xz * 0.5f, time * 0.03f);
+    float n1 = pNoise(flow, noise, smp);
+    float n2 = pNoise(flow * 2.6f + 0.31f, noise, smp);
+    return float2(smoothstep(0.35f, 0.65f, n1 * 0.65f + n2 * 0.35f), n2);
+}
+
+fragment float4 frag_main(PoolVOut in [[stage_in]],
+                          constant PoolUniforms& U [[buffer(2)]],
+                          texture3d<float> fire_noise [[texture(0)]],
+                          sampler noise_smp [[sampler(0)]],
+                          texture3d<float> fire_lut [[texture(1)]],
+                          sampler lut_smp [[sampler(1)]])
+{
+    float2 local = (in.uv - 0.5f) * 2.0f;
+    float r = length(local);
+    float2 ang = local / max(r, 1.0e-5f);
+    float edge_n = pNoise(float3(ang * 0.35f, 0.3f), fire_noise, noise_smp);
+    float rim = 0.72f + edge_n * 0.5f;
+    float2 cn = pCrust(in.world.xz, U.u_poolParams.y, fire_noise, noise_smp);
+    float crust = cn.x;
+    float n2 = cn.y;
+    float inner = pSstep(rim, rim * 0.25f, r);
+    float temp = U.u_poolParams.x * (inner * 0.55f + 0.45f) * (1.1f - crust * 0.85f);
+    float3 albedo = mix(float3(0.012f, 0.01f, 0.009f),
+                        float3(0.03f, 0.022f, 0.018f), crust);
+    float3 emission = pLutRgb(min(temp, 0.98f), fire_lut, lut_smp) * 1.15f;
+    float alpha = pSstep(rim, rim * 0.9f, r) * step(r, 1.0f);
+    float3 color = emission + albedo * 0.02f;
+    return float4(max(color, float3(0.0f)), alpha);
+}

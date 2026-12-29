@@ -1,0 +1,85 @@
+// Per-part heat/burn/gas/jet statistics (port of shaders/compute/body_parts.comp).
+// One 64-thread workgroup per part. Slot map: BodyParams buffer(1); Static
+// SSBO binding 1 -> buffer(2); state_tex texture 2; parts_dst image 3;
+// parts_out SSBO/readback binding 4 -> buffer(5); base_normal_tex texture 5;
+// gas_tex texture 6; body_vol texture 7.
+
+kernel void compute_main(constant BodyParams& R [[buffer(1)]],
+                         device const float4* base_jitter [[buffer(2)]],
+                         texture2d<float> state_tex [[texture(2)]],
+                         sampler state_smp [[sampler(2)]],
+                         texture2d<float, access::write> parts_dst [[texture(3)]],
+                         device float4* parts_out [[buffer(5)]],
+                         texture2d<float> base_normal_tex [[texture(5)]],
+                         sampler base_normal_smp [[sampler(5)]],
+                         texture3d<float> gas_tex [[texture(6)]],
+                         sampler gas_smp [[sampler(6)]],
+                         texture3d<float> body_vol [[texture(7)]],
+                         sampler body_vol_smp [[sampler(7)]],
+                         uint3 gid [[thread_position_in_grid]])
+{
+    threadgroup float4 acc[64];
+    threadgroup float4 acc2[64];
+    threadgroup float4 acc3[64];
+
+    uint k = gid.x / 64u;
+    uint t = gid.x % 64u;
+    float4 a = float4(0.0f);
+    float4 b = float4(0.0f);
+    float4 c = float4(0.0f);
+    int partsCount = int(R.misc2.z);
+    float impact = R.jet.w;
+    if (int(k) < partsCount) {
+        int part = int(k);
+        for (int i = int(t); i < B_COUNT; i += 64) {
+            float4 bj = base_jitter[i];
+            if (body_part_of(bj.w) != part) continue;
+            int2 px = body_texel_of(i, B_TEX_W);
+            float4 st = state_tex.read(uint2(px), 0);
+            a += float4(st.x, 0.0f, st.z, 1.0f);
+            a.y = max(a.y, st.x);
+            b.xy += float2(st.w, st.y);
+            if (st.y < 1.0f) {
+                float3 n = base_normal_tex.read(uint2(px), 0).xyz;
+                float3 p = body_displaced(R, bj.xyz, n, st.y, part);
+                float g = body_gas_at(R, gas_tex, gas_smp, p, n);
+                b.z += g;
+                b.w = max(b.w, g);
+                c.z += g > 0.15f ? 1.0f : 0.0f;
+                if (impact > 0.01f) {
+                    float e = impact * body_jet_hit(R, part, body_vol,
+                                                    body_vol_smp, p, n, 0.0f);
+                    c.x += e;
+                    c.y = max(c.y, e);
+                }
+            }
+        }
+    }
+    acc[t] = a;
+    acc2[t] = b;
+    acc3[t] = c;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (t < s) {
+            float4 o = acc[t + s];
+            acc[t] = float4(acc[t].x + o.x, max(acc[t].y, o.y),
+                            acc[t].z + o.z, acc[t].w + o.w);
+            float4 o2 = acc2[t + s];
+            acc2[t] = float4(acc2[t].xyz + o2.xyz, max(acc2[t].w, o2.w));
+            float4 o3 = acc3[t + s];
+            acc3[t] = float4(acc3[t].x + o3.x, max(acc3[t].y, o3.y),
+                             acc3[t].z + o3.z, 0.0f);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (t == 0u) {
+        float4 sum = acc[0];
+        float inv = 1.0f / max(sum.w, 1.0f);
+        float4 r = float4(sum.x * inv, sum.y, sum.z * inv, sum.w);
+        parts_dst.write(r, uint2(k, 0u));
+        parts_out[k * 3u] = r;
+        parts_out[k * 3u + 1u] = float4(acc2[0].xyz * inv, acc2[0].w);
+        parts_out[k * 3u + 2u] = float4(acc3[0].x * inv, acc3[0].y,
+                                        acc3[0].z * inv, 0.0f);
+    }
+}

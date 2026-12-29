@@ -1,0 +1,54 @@
+// MAC divergence and solid mask (port of mac_divergence.comp).
+// rhs.r divergence (outward face flux / h minus expansion), rhs.g solid bits
+// (bit0 this cell, bits1..6 neighbors x-/x+/y-/y+/z-/z+). Top +x/+y/+z layer is
+// the zero-pressure ghost layer. prs_dst is warm-started from prs_tex*0.96.
+// Slot map: param buffer(1); face_tex 1/1; prs_tex 2/2; body_tex 3/3;
+// prs_dst image 4; rhs_dst image 5.
+
+constant int3 kDirs[6] = {int3(-1, 0, 0), int3(1, 0, 0), int3(0, -1, 0),
+                          int3(0, 1, 0), int3(0, 0, -1), int3(0, 0, 1)};
+
+kernel void compute_main(constant SimParams& P [[buffer(1)]],
+                         texture3d<float> face_tex [[texture(1)]],
+                         sampler face_smp [[sampler(1)]],
+                         texture3d<float> prs_tex [[texture(2)]],
+                         sampler prs_smp [[sampler(2)]],
+                         texture3d<float> body_tex [[texture(3)]],
+                         sampler body_smp [[sampler(3)]],
+                         texture3d<float, access::write> prs_dst [[texture(4)]],
+                         texture3d<float, access::write> rhs_dst [[texture(5)]],
+                         uint3 c [[thread_position_in_grid]])
+{
+    uint3 Nu = uint3(rhs_dst.get_width(), rhs_dst.get_height(), rhs_dst.get_depth());
+    if (any(c >= Nu)) return;
+    int3 ci = int3(c);
+    int3 top = int3(Nu) - int3(1);
+    float h = BOX_SIZE.x / float(Nu.x);
+    float3 w = (float3(c) + 0.5) / float3(Nu) * BOX_SIZE + BOX_MIN;
+
+    bool solid = body_sd(P, body_tex, body_smp, w) < 0.0;
+    int mask = solid ? 1 : 0;
+    for (int i = 0; i < 6; ++i) {
+        int3 n = ci + kDirs[i];
+        bool inside = all(n >= int3(0)) && all(n <= top);
+        if (inside ? (body_sd(P, body_tex, body_smp,
+                              w + float3(kDirs[i]) * h) < 0.0)
+                   : solid)
+            mask |= 2 << i;
+    }
+
+    if (any(ci == top)) {
+        rhs_dst.write(float4(0.0, float(mask), 0.0, 0.0), c);
+        prs_dst.write(float4(0.0, 0.0, 0.0, 0.0), c);
+        return;
+    }
+
+    float4 me = face_tex.read(c, 0);
+    float u1 = face_tex.read(uint3(min(ci + int3(1, 0, 0), top)), 0).x;
+    float v1 = face_tex.read(uint3(min(ci + int3(0, 1, 0), top)), 0).y;
+    float w1 = face_tex.read(uint3(min(ci + int3(0, 0, 1), top)), 0).z;
+    float div = (u1 - me.x + v1 - me.y + w1 - me.z) / h - me.w;
+
+    rhs_dst.write(float4(div, float(mask), 0.0, 0.0), c);
+    prs_dst.write(float4(prs_tex.read(c, 0).x * 0.96, 0.0, 0.0, 0.0), c);
+}

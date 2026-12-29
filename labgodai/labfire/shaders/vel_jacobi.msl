@@ -1,0 +1,63 @@
+// Pressure Jacobi iteration (port of vel_jacobi.comp).
+// Slot map: param buffer(1); src pressure 1/1; rhs 2/2; dst image 3.
+// With MAC defined: top +x/+y/+z ghost layer pressure zero and damped Jacobi
+// weight 6/7; without MAC: centered grid formulation.
+
+kernel void compute_main(constant SimParams& P [[buffer(1)]],
+                         texture3d<float> src [[texture(1)]],
+                         sampler src_smp [[sampler(1)]],
+                         texture3d<float> rhs_tex [[texture(2)]],
+                         sampler rhs_smp [[sampler(2)]],
+                         texture3d<float, access::write> dst [[texture(3)]],
+                         uint3 c [[thread_position_in_grid]])
+{
+    uint3 Nu = uint3(dst.get_width(), dst.get_height(), dst.get_depth());
+    if (any(c >= Nu)) return;
+    int3 ci = int3(c);
+    int3 top = int3(Nu) - int3(1);
+    float h = BOX_SIZE.x / float(Nu.x);
+
+#ifdef MAC
+    if (any(ci == top)) {
+        dst.write(float4(0.0, 0.0, 0.0, 0.0), c);
+        return;
+    }
+#endif
+
+    float me = src.read(c, 0).x;
+    float2 rhs = rhs_tex.read(c, 0).xy;
+    int mask = int(rhs.y + 0.5);
+
+    float x_lo = ci.x == 0 ? 0.0
+                           : ((mask & 2) != 0
+                                  ? me
+                                  : src.read(uint3(ci + int3(-1, 0, 0)), 0).x);
+    float x_hi = ci.x == top.x
+                     ? 0.0
+                     : ((mask & 4) != 0
+                            ? me
+                            : src.read(uint3(ci + int3(1, 0, 0)), 0).x);
+    float y_lo = (ci.y == 0 || (mask & 8) != 0)
+                     ? me
+                     : src.read(uint3(ci + int3(0, -1, 0)), 0).x;
+    float y_hi = ci.y == top.y
+                     ? 0.0
+                     : ((mask & 16) != 0
+                            ? me
+                            : src.read(uint3(ci + int3(0, 1, 0)), 0).x);
+    float z_lo = ci.z == 0 ? 0.0
+                           : ((mask & 32) != 0
+                                  ? me
+                                  : src.read(uint3(ci + int3(0, 0, -1)), 0).x);
+    float z_hi = ci.z == top.z
+                     ? 0.0
+                     : ((mask & 64) != 0
+                            ? me
+                            : src.read(uint3(ci + int3(0, 0, 1)), 0).x);
+
+    float p = (x_lo + x_hi + y_lo + y_hi + z_lo + z_hi - rhs.x * h * h) / 6.0;
+#ifdef MAC
+    p = mix(me, p, 6.0 / 7.0);
+#endif
+    dst.write(float4(p, 0.0, 0.0, 0.0), c);
+}

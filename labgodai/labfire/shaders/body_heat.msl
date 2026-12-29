@@ -1,0 +1,47 @@
+// Heat helpers shared by body_step and body_parts (port of
+// shaders/compute/inc/body_heat.glslinc). Callers provide the body volume SDF
+// and gas fields; g_part is the per-vertex/per-part material row index.
+
+inline float body_jet_light(constant BodyParams& R,
+                            texture3d<float> body_vol, sampler body_vol_smp,
+                            float3 p, float3 n)
+{
+    float3 q = p + n * 0.06f;
+    float3 dir = -R.jet.xyz;
+    float vis = 1.0f;
+    float t = 0.0f;
+    for (int s = 0; s < 32; ++s) {
+        float3 uvw = (q + dir * t - R.vol_min.xyz) / R.vol_size.xyz;
+        if (any(uvw < float3(0.0f)) || any(uvw > float3(1.0f))) break;
+        float sd = body_vol.sample(body_vol_smp, uvw, level(0.0f)).r;
+        vis = min(vis, clamp(sd * 14.0f + 0.3f, 0.0f, 1.0f));
+        if (vis <= 0.0f) break;
+        t += max(sd * 0.8f, 0.025f);
+    }
+    return vis;
+}
+
+inline float body_jet_hit(constant BodyParams& R, int g_part,
+                          texture3d<float> body_vol, sampler body_vol_smp,
+                          float3 p, float3 n, float wrap)
+{
+    float facing = max(0.0f, -dot(n, R.jet.xyz));
+    float3 r = p - R.mouth.xyz;
+    float3 off = r - R.jet.xyz * dot(r, R.jet.xyz);
+    float beam = exp(-dot(off, off) / 1.7f);
+    float e = pow(facing, 0.75f) * beam * 1.15f +
+              wrap * (0.6f + 0.4f * max(0.0f, n.y));
+    float reach = R.part[g_part * 4 + 3].z;
+    e *= exp(-dot(off, off) / (reach * reach));
+    if (e > 1.0e-4f) e *= body_jet_light(R, body_vol, body_vol_smp, p, n);
+    return e;
+}
+
+inline float body_gas_at(constant BodyParams& R,
+                         texture3d<float> gas_tex, sampler gas_smp,
+                         float3 p, float3 n)
+{
+    float3 uvw = (p + n * 0.12f - R.gas_min.xyz) / R.gas_size.xyz;
+    if (any(uvw < float3(0.0f)) || any(uvw > float3(1.0f))) return 0.0f;
+    return gas_tex.sample(gas_smp, uvw, level(0.0f)).g;
+}

@@ -1,0 +1,23 @@
+// Lens pass 2 (port of shaders/compute/lens_blur.comp): horizontal 9-tap
+// binomial blur; compiled with LENS_STEP = 1, 3, 9, 27 and ping-ponged four
+// times from streak[0] back to streak[0].
+// Slot map: src 0/0; dst image 1 (2D).
+kernel void compute_main(texture2d<float> src_tex [[texture(0)]],
+                         sampler src_smp [[sampler(0)]],
+                         texture2d<float, access::write> dst [[texture(1)]],
+                         uint3 gid [[thread_position_in_grid]])
+{
+    uint W = dst.get_width();
+    uint H = dst.get_height();
+    if (gid.x >= W || gid.y >= H || gid.z != 0) return;
+    float2 texel = 1.0f / float2(float(W), float(H));
+    float2 uv = (float2(float(gid.x), float(gid.y)) + 0.5f) * texel;
+    const float WGT[5] = {0.2734375f, 0.21875f, 0.109375f, 0.03125f, 0.00390625f};
+    float3 sum = src_tex.sample(src_smp, uv, level(0.0)).rgb * WGT[0];
+    for (int i = 1; i < 5; ++i) {
+        float2 off = float2(float(i * LENS_STEP) * texel.x, 0.0f);
+        sum += (src_tex.sample(src_smp, uv + off, level(0.0)).rgb +
+                src_tex.sample(src_smp, uv - off, level(0.0)).rgb) * WGT[i];
+    }
+    dst.write(float4(sum, 1.0f), uint2(gid.x, gid.y));
+}

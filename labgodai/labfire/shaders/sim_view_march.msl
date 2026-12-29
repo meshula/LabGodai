@@ -1,0 +1,127 @@
+// Validation-facing single-box volume raymarch (no scene depth, no temporal
+// history, no RT visibility; rt_strength=0). Core of reference
+// volume_march.comp adapted for t-fire-sim-view diagnostics.
+// Slot map: VolumeParams buffer(1); gas_tex 1/1; light_tex 2/2; far_tex 3/3;
+// moon_tex 4/4; lut_tex 5/5 (3D 256x1x1); dst image 6 (W x H x 1 RGBA32F).
+
+constant float3 kMoonColor = float3(0.42, 0.52, 0.8);
+constant float3 kAmbient = float3(0.006, 0.008, 0.014);
+
+inline float3 fire_color(constant VolumeParams& V, texture3d<float> lut_tex,
+                         sampler lut_smp, float T)
+{
+    float u = clamp(T / max(V.box_min.w, 1e-4), 0.0, 1.0);
+    return lut_tex.sample(lut_smp, float3(u, 0.5, 0.5), level(0.0)).rgb;
+}
+
+inline float smoke_density(float4 s)
+{
+    return s.x * 1.9;
+}
+
+inline float3 soft_light(float3 c)
+{
+    return c / (c.x * 1.6 + 1.0);
+}
+
+kernel void compute_main(constant VolumeParams& V [[buffer(1)]],
+                         texture3d<float> gas_tex [[texture(1)]],
+                         sampler gas_smp [[sampler(1)]],
+                         texture3d<float> light_tex [[texture(2)]],
+                         sampler light_smp [[sampler(2)]],
+                         texture3d<float> far_tex [[texture(3)]],
+                         sampler far_smp [[sampler(3)]],
+                         texture3d<float> moon_tex [[texture(4)]],
+                         sampler moon_smp [[sampler(4)]],
+                         texture3d<float> lut_tex [[texture(5)]],
+                         sampler lut_smp [[sampler(5)]],
+                         texture3d<float, access::write> dst [[texture(6)]],
+                         uint3 gid [[thread_position_in_grid]])
+{
+    uint W = dst.get_width();
+    uint H = dst.get_height();
+    if (gid.x >= W || gid.y >= H || gid.z != 0) return;
+
+    uint2 px = gid.xy;
+    float2 uv = (float2(px) + 0.5) / float2(float(W), float(H));
+    float3 eye = V.eye.xyz;
+    float3 fwd = V.cam_z.xyz;
+    float3 rd = normalize(fwd + V.cam_x.xyz * (uv.x * 2.0 - 1.0) +
+                          V.cam_y.xyz * (1.0 - uv.y * 2.0));
+
+    float3 lo = V.box_min.xyz;
+    float3 box = V.box_size.xyz;
+
+    float3 inv = 1.0 / (rd + float3(0.00001));
+    float3 t0 = (lo - eye) * inv;
+    float3 t1 = (lo + box - eye) * inv;
+    float3 ta = min(t0, t1);
+    float3 tb = max(t0, t1);
+    float t_near = max(max(max(ta.x, ta.y), ta.z), 0.0);
+    float t_far = min(min(tb.x, tb.y), tb.z);
+    if (t_far <= t_near) {
+        dst.write(float4(0.0, 0.0, 0.0, 1.0), gid);
+        return;
+    }
+
+    float g = SMOKE_PHASE_G;
+    float moon_phase = (1.0 - g * g) /
+        pow(1.0 + g * g - 2.0 * g * dot(rd, V.moon_dir.xyz), 1.5);
+    float ign = fract(dot(float2(px), float2(0.06711056, 0.00583715)) *
+                          52.9829189 + V.cam_y.w * 0.61803);
+    int steps = max(4, int(V.cam_z.w));
+    float dl = (t_far - t_near) / float(steps);
+    float t = t_near + dl * ign;
+    float3 e3 = 1.536 / float3(float(gas_tex.get_width()),
+                               float(gas_tex.get_height()),
+                               float(gas_tex.get_depth()));
+
+    float3 color = float3(0.0);
+    float trans = 1.0;
+    for (int i = 0; i < steps; ++i) {
+        if (trans < 0.01) break;
+        float3 pos = eye + rd * t;
+        float3 uvw = (pos - lo) / box;
+
+        float4 far_s = far_tex.sample(far_smp, uvw, level(0.0));
+        if (far_s.a > 0.02) {
+            float4 s = gas_tex.sample(gas_smp, uvw, level(0.0));
+            float smoke = smoke_density(s);
+            float sigma = smoke * smoke / (smoke + EDGE) * THICKNESS +
+                          volume_sstep(0.12, 0.34, s.y) * s.y * FLAME_BODY;
+            if (sigma > 0.01) {
+                float3 close = soft_light(light_tex.sample(light_smp, uvw,
+                                                           level(0.0)).xyz);
+                float3 fire = close * FIRE_ON_SMOKE + far_s.xyz * FAR_ON_SMOKE;
+                float calm = (1.0 - volume_sstep(0.0, 0.4, s.y)) *
+                             max(1.0 - close.x * 1.1, 0.0);
+                float3 moon = kMoonColor *
+                    moon_tex.sample(moon_smp, uvw, level(0.0)).x *
+                    MOON_ON_SMOKE * moon_phase;
+
+                float3 slope = -(float3(
+                    smoke_density(gas_tex.sample(gas_smp, uvw + float3(e3.x, 0.0, 0.0), level(0.0))),
+                    smoke_density(gas_tex.sample(gas_smp, uvw + float3(0.0, e3.y, 0.0), level(0.0))),
+                    smoke_density(gas_tex.sample(gas_smp, uvw + float3(0.0, 0.0, e3.z), level(0.0)))) - smoke);
+                float3 nrm = normalize(slope + float3(0.0001));
+                float facing = dot(nrm, V.moon_dir.xyz) * 0.5 + 0.5;
+                float folds = (max(dot(nrm, -rd), 0.0) * 0.35 + facing * 0.65) *
+                                  RELIEF + (1.0 - RELIEF);
+
+                float3 lit = ((fire + moon * calm) * folds + kAmbient) *
+                             SMOKE_ALBEDO;
+                float3 emission = fire_color(V, lut_tex, lut_smp, s.y) *
+                                  EMIT_GAIN * (s.w * FRONT_BOOST + 1.0);
+
+                float seg = exp(-sigma * dl);
+                color += (lit + emission) * (1.0 - seg) * trans;
+                trans *= seg;
+            }
+        }
+        if (trans < 0.01) break;
+        t += dl;
+    }
+
+    float3 held = color / (max(max(color.r, color.g), color.b) * HOLD_HUE + 1.0);
+    dst.write(float4(held, trans), gid);
+}

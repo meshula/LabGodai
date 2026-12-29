@@ -1,0 +1,50 @@
+// Body distance-volume seeds (port of shaders/compute/body_seed.comp).
+// MODE 0 clears the 64^3 JFA seed grid; MODE 1 writes each vertex's current
+// (posed/deformed) position and marks its voxel with the vertex index.
+// Slot map: BodyParams buffer(1); Static SSBO binding 1 -> buffer(2);
+// state_tex texture 2; base_normal_tex texture 3; Seeds SSBO binding 4 ->
+// buffer(5); Positions SSBO binding 5 -> buffer(6).
+//
+// Deterministic variant: several vertices can fall in the same voxel; instead
+// of a last-writer-wins race (reference comment "tanto faz"), the lowest
+// vertex index wins via an atomic compare-exchange. The nearest-surface field
+// is otherwise identical and checksums become repeatable across runs.
+#include <metal_atomic>
+
+kernel void compute_main(constant BodyParams& R [[buffer(1)]],
+                         device const float4* base_jitter [[buffer(2)]],
+                         texture2d<float> state_tex [[texture(2)]],
+                         sampler state_smp [[sampler(2)]],
+                         texture2d<float> base_normal_tex [[texture(3)]],
+                         sampler base_normal_smp [[sampler(3)]],
+                         device atomic_int* seeds [[buffer(5)]],
+                         device float4* cur_pos [[buffer(6)]],
+                         uint3 gid [[thread_position_in_grid]])
+{
+#if BODY_SEED_MODE == 1
+    int i = int(gid.x);
+    if (i >= B_COUNT) return;
+    int2 t = body_texel_of(i, B_TEX_W);
+    float3 n = base_normal_tex.read(uint2(t), 0).xyz;
+    float melted = state_tex.read(uint2(t), 0).y;
+    float4 bj = base_jitter[i];
+    float3 p = body_displaced(R, bj.xyz, n, melted, body_part_of(bj.w));
+    cur_pos[i] = float4(p, 1.0f);
+    int3 v = int3(floor((p - B_VOL_MIN) / B_VOL_SIZE * float(BODY_VOL_RES)));
+    if (any(v < int3(0)) || any(v >= int3(BODY_VOL_RES))) return;
+    device atomic_int* slot =
+        &seeds[(v.z * BODY_VOL_RES + v.y) * BODY_VOL_RES + v.x];
+    int cur = atomic_load_explicit(slot, memory_order_relaxed);
+    while (cur < 0 || i < cur) {
+        if (atomic_compare_exchange_weak_explicit(
+                slot, &cur, i, memory_order_relaxed, memory_order_relaxed))
+            break;
+    }
+#else
+    int3 c = int3(gid);
+    if (any(c >= int3(BODY_VOL_RES))) return;
+    device atomic_int* slot =
+        &seeds[(c.z * BODY_VOL_RES + c.y) * BODY_VOL_RES + c.x];
+    atomic_store_explicit(slot, -1, memory_order_relaxed);
+#endif
+}

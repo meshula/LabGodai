@@ -1,0 +1,36 @@
+// MAC staggered velocity advection (port of mac_advect.comp). Each texel
+// stores u on the left x- face, v on the bottom y- face and w on the back z-
+// face; w also stores the gas expansion scalar at the cell center. Each
+// component backtraces from its own face (RK2).
+// Slot map: param buffer(1); face_tex texture/sampler 1; dst image texture 2.
+
+inline float3 mac_trace(constant SimParams& P, texture3d<float> face_tex,
+                        sampler face_smp, float3 uvw, float3 off, float3 scale)
+{
+    float3 at = uvw - off;
+    float3 v1 = vel_at(face_tex, face_smp, at);
+    float3 v2 = vel_at(face_tex, face_smp, at - v1 * scale * 0.5);
+    return vel_at(face_tex, face_smp, at - v2 * scale);
+}
+
+kernel void compute_main(constant SimParams& P [[buffer(1)]],
+                         texture3d<float> face_tex [[texture(1)]],
+                         sampler face_smp [[sampler(1)]],
+                         texture3d<float, access::write> dst [[texture(2)]],
+                         uint3 c [[thread_position_in_grid]])
+{
+    uint3 Nu = uint3(dst.get_width(), dst.get_height(), dst.get_depth());
+    if (any(c >= Nu)) return;
+    float3 Nf = float3(Nu);
+    float3 uvw = (float3(c) + 0.5) / Nf;
+    float3 half_cell = 0.5 / Nf;
+    float3 scale = DT / BOX_SIZE;
+
+    float u = mac_trace(P, face_tex, face_smp, uvw,
+                        float3(half_cell.x, 0.0, 0.0), scale).x;
+    float v = mac_trace(P, face_tex, face_smp, uvw,
+                        float3(0.0, half_cell.y, 0.0), scale).y;
+    float w = mac_trace(P, face_tex, face_smp, uvw,
+                        float3(0.0, 0.0, half_cell.z), scale).z;
+    dst.write(float4(u, v, w, 0.0), c);
+}

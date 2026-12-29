@@ -1,0 +1,51 @@
+// Far fire light at eighth resolution (port of light_far.comp); alpha is the
+// occupancy mask dilated 2 cells. Slot map: src 0/0 (far light); light_tex 1/1
+// (near light[0]); dst image 2. No parameter block.
+
+inline float3 far_face(texture3d<float> src, int3 c, int3 top, int3 d,
+                       bool edge, float3 me)
+{
+    if (edge) return me * 0.6;
+    return src.read(uint3(clamp(c + d, int3(0), top)), 0).xyz;
+}
+
+inline float far_occ_n(texture3d<float> src, int3 c, int3 top, int3 d)
+{
+    return src.read(uint3(clamp(c + d, int3(0), top)), 0).a;
+}
+
+kernel void compute_main(texture3d<float> src [[texture(0)]],
+                         sampler src_smp [[sampler(0)]],
+                         texture3d<float> light_tex [[texture(1)]],
+                         sampler light_smp [[sampler(1)]],
+                         texture3d<float, access::write> dst [[texture(2)]],
+                         uint3 c [[thread_position_in_grid]])
+{
+    uint3 Nu = uint3(dst.get_width(), dst.get_height(), dst.get_depth());
+    if (any(c >= Nu)) return;
+    int3 ci = int3(c);
+    int3 top = int3(Nu) - int3(1);
+    float3 me = src.read(c, 0).xyz;
+    float3 uvw = (float3(c) + 0.5) / float3(Nu);
+
+    float around = max(
+        max(max(far_occ_n(src, ci, top, int3(1, 0, 0)),
+                far_occ_n(src, ci, top, int3(-1, 0, 0))),
+            max(far_occ_n(src, ci, top, int3(0, 1, 0)),
+                far_occ_n(src, ci, top, int3(0, -1, 0)))),
+        max(far_occ_n(src, ci, top, int3(0, 0, 1)),
+            far_occ_n(src, ci, top, int3(0, 0, -1))));
+    float4 near_light = light_tex.sample(light_smp, uvw, level(0.0));
+    float here = near_light.a > 0.0005 ? 1.0 : 0.0;
+    float occ = max(here, around - 0.4);
+
+    float3 avg =
+        (far_face(src, ci, top, int3(1, 0, 0), ci.x == top.x, me) +
+         far_face(src, ci, top, int3(-1, 0, 0), ci.x == 0, me) +
+         far_face(src, ci, top, int3(0, 1, 0), ci.y == top.y, me) +
+         src.read(uint3(clamp(ci + int3(0, -1, 0), int3(0), top)), 0).xyz +
+         far_face(src, ci, top, int3(0, 0, 1), ci.z == top.z, me) +
+         far_face(src, ci, top, int3(0, 0, -1), ci.z == 0, me)) / 6.0;
+
+    dst.write(float4(near_light.xyz * 0.02 + avg * 0.995, occ), c);
+}

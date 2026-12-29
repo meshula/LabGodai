@@ -1,0 +1,66 @@
+// Divergence/Jacobi diagnostic reduction (port of diag_divergence.comp).
+// 64 threads sweep cells and write partial sums:
+// (sum before^2, sum after^2, free cell count, sum solver residual^2).
+// Slot map: param buffer(1); vel_tex 1/1; rhs_tex 2/2; prs_tex 3/3;
+// Result SSBO LabGL bindingIndex 4 -> Metal buffer(5).
+
+kernel void compute_main(constant SimParams& P [[buffer(1)]],
+                         texture3d<float> vel_tex [[texture(1)]],
+                         sampler vel_smp [[sampler(1)]],
+                         texture3d<float> rhs_tex [[texture(2)]],
+                         sampler rhs_smp [[sampler(2)]],
+                         texture3d<float> prs_tex [[texture(3)]],
+                         sampler prs_smp [[sampler(3)]],
+                         device float4* partial [[buffer(5)]],
+                         uint tid [[thread_position_in_grid]])
+{
+    if (tid >= 64u) return;
+    int Nx = int(vel_tex.get_width());
+    int Ny = int(vel_tex.get_height());
+    int Nz = int(vel_tex.get_depth());
+    int3 N = int3(Nx, Ny, Nz);
+    int3 hi = N - int3(4);
+    float h = BOX_SIZE.x / float(Nx);
+    int total = Nx * Ny * Nz;
+
+    float sum_before = 0.0;
+    float sum_after = 0.0;
+    float count = 0.0;
+    float sum_solver = 0.0;
+    for (int i = int(tid); i < total; i += 64) {
+        int3 c = int3(i % Nx, (i / Nx) % Ny, i / (Nx * Ny));
+        if (any(c < int3(3)) || any(c > hi)) continue;
+        uint3 cu = uint3(c);
+        float2 rhs = rhs_tex.read(cu, 0).xy;
+        if (rhs.y > 0.5) continue;
+#ifdef MAC
+        float4 me = vel_tex.read(cu, 0);
+        float u1 = vel_tex.read(uint3(c + int3(1, 0, 0)), 0).x;
+        float v1 = vel_tex.read(uint3(c + int3(0, 1, 0)), 0).y;
+        float w1 = vel_tex.read(uint3(c + int3(0, 0, 1)), 0).z;
+        float after = (u1 - me.x + v1 - me.y + w1 - me.z) / h - me.w;
+#else
+        float after =
+            (vel_tex.read(uint3(c + int3(1, 0, 0)), 0).x -
+             vel_tex.read(uint3(c - int3(1, 0, 0)), 0).x +
+             vel_tex.read(uint3(c + int3(0, 1, 0)), 0).y -
+             vel_tex.read(uint3(c - int3(0, 1, 0)), 0).y +
+             vel_tex.read(uint3(c + int3(0, 0, 1)), 0).z -
+             vel_tex.read(uint3(c - int3(0, 0, 1)), 0).z) / (2.0 * h) -
+            vel_tex.read(cu, 0).w;
+#endif
+        float lap = (prs_tex.read(uint3(c + int3(1, 0, 0)), 0).x +
+                     prs_tex.read(uint3(c + int3(-1, 0, 0)), 0).x +
+                     prs_tex.read(uint3(c + int3(0, 1, 0)), 0).x +
+                     prs_tex.read(uint3(c + int3(0, -1, 0)), 0).x +
+                     prs_tex.read(uint3(c + int3(0, 0, 1)), 0).x +
+                     prs_tex.read(uint3(c + int3(0, 0, -1)), 0).x -
+                     6.0 * prs_tex.read(cu, 0).x) / (h * h);
+        float solver = lap - rhs.x;
+        sum_before += rhs.x * rhs.x;
+        sum_after += after * after;
+        sum_solver += solver * solver;
+        count += 1.0;
+    }
+    partial[tid] = float4(sum_before, sum_after, count, sum_solver);
+}

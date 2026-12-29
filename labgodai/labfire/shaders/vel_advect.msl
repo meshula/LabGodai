@@ -1,0 +1,16 @@
+// Colocada velocity semi-Lagrangian advection (port of vel_advect.comp).
+// Slot map: param buffer(1); vel_tex texture/sampler 1; dst image texture 2.
+
+kernel void compute_main(constant SimParams& P [[buffer(1)]],
+                         texture3d<float> vel_tex [[texture(1)]],
+                         sampler vel_smp [[sampler(1)]],
+                         texture3d<float, access::write> dst [[texture(2)]],
+                         uint3 c [[thread_position_in_grid]])
+{
+    uint3 N = uint3(dst.get_width(), dst.get_height(), dst.get_depth());
+    if (any(c >= N)) return;
+    float3 uvw = (float3(c) + 0.5) / float3(N);
+    float3 from = backtrace(vel_tex, vel_smp, uvw, DT / BOX_SIZE);
+    float4 v = vel_tex.sample(vel_smp, from, level(0.0));
+    dst.write(float4(v.xyz, 0.0), c);
+}

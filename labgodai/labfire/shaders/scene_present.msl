@@ -1,0 +1,63 @@
+// Placeholder HDR scene -> drawable presentation (t-fire-scene-pipeline).
+// Samples the offscreen HDR scene color (texture 0) and depth (texture 1).
+// u_presentParams = (exposure, mode, near, far); mode 0 tonemaps color,
+// mode 1 outputs raw depth for probes. The real post chain replaces this.
+#include <metal_stdlib>
+using namespace metal;
+
+struct PresentVertIn {
+    float4 a_position [[attribute(0)]];
+    float4 a_color    [[attribute(1)]];
+    float2 a_texcoord [[attribute(2)]];
+    float3 a_normal   [[attribute(3)]];
+    float4 a_tangent  [[attribute(4)]];
+};
+
+struct PresentUniforms {
+    float4 u_presentParams;
+    float4 u_resolution;
+};
+
+struct PresentVOut {
+    float4 pos [[position]];
+    float2 uv;
+};
+
+vertex PresentVOut vert_main(PresentVertIn in [[stage_in]])
+{
+    PresentVOut o;
+    o.pos = float4(in.a_position.xy, 0.0, 1.0);
+    o.uv = in.a_texcoord;
+    return o;
+}
+
+fragment float4 frag_main(PresentVOut in [[stage_in]],
+                          constant PresentUniforms& U [[buffer(2)]],
+                          texture2d<float> u_sceneColor [[texture(0)]],
+                          sampler colorSmp [[sampler(0)]],
+                          texture2d<float> u_sceneDepth [[texture(1)]],
+                          sampler depthSmp [[sampler(1)]])
+{
+    int mode = int(U.u_presentParams.y + 0.5);
+    if (mode == 1) {
+        float d = u_sceneDepth.sample(depthSmp, in.uv).r;
+        return float4(d, d, d, 1.0);
+    }
+    if (mode == 2) {
+        // Final LDR labfx post output (display-encoded bytes): decode to linear
+        // so the sRGB root target re-encodes to the same display values.
+        float3 s = clamp(u_sceneColor.sample(colorSmp, in.uv).rgb, 0.0, 1.0);
+        float3 lin = mix(s / 12.92,
+                         pow((s + 0.055) / 1.055, float3(2.4)),
+                         step(float3(0.04045), s));
+        return float4(lin, 1.0);
+    }
+    float3 hdr = max(u_sceneColor.sample(colorSmp, in.uv).rgb, float3(0.0));
+    hdr *= max(U.u_presentParams.x, 0.0);
+    // ACES-like placeholder curve; outputs display-linear RGB (the sRGB root
+    // target encodes on write, probe float targets read the curve directly).
+    float3 mapped = (hdr * (2.51 * hdr + 0.03)) /
+                    max(hdr * (2.43 * hdr + 0.59) + 0.14, float3(1.0e-6));
+    mapped = clamp(mapped, float3(0.0), float3(1.0));
+    return float4(mapped, 1.0);
+}

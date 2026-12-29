@@ -1,0 +1,39 @@
+// Distant ridge silhouette (port of world_env.gd::_build_ridge shader):
+// unshaded, cull-disabled dark gradient from y=0..60.
+#include <metal_stdlib>
+using namespace metal;
+
+struct RidgeVertIn {
+    float4 a_position [[attribute(0)]];
+};
+
+struct RidgeBuiltins {
+    float4x4 u_modelview;
+    float4x4 u_projection;
+    float4x4 u_modelviewProjection;
+    float3x3 u_normalMatrix;
+};
+
+struct RidgeVOut {
+    float4 pos [[position]];
+    float worldY;
+};
+
+vertex RidgeVOut vert_main(RidgeVertIn in [[stage_in]],
+                           constant RidgeBuiltins& B [[buffer(3)]])
+{
+    RidgeVOut o;
+    float4 clip = B.u_modelviewProjection * float4(in.a_position.xyz, 1.0f);
+    clip.z = 0.5f * clip.z + 0.5f * clip.w;
+    o.pos = clip;
+    o.worldY = in.a_position.y;
+    return o;
+}
+
+fragment float4 frag_main(RidgeVOut in [[stage_in]])
+{
+    float t = smoothstep(0.0f, 60.0f, in.worldY);
+    float3 col = mix(float3(0.022f, 0.018f, 0.022f),
+                     float3(0.006f, 0.007f, 0.011f), t);
+    return float4(col, 1.0f);
+}

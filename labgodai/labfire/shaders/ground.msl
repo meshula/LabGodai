@@ -1,0 +1,294 @@
+// Night ground (port of shaders/spatial/ground.gdshader + surface/fire_gi
+// helpers): two-scale repeating ground texture, scorch mask around the rock,
+// fire GI + ambient + moon/studio direct lights (with moon shadow map), and
+// exponential-squared distance fog to the horizon.
+//
+// Uniforms (buffer(2), first-set order):
+//   u_cameraPos, u_params (studio, scorch, rock_x, rock_z),
+//   u_flag (gi_gain, rt_strength, time, unused), u_moonDir, u_moonColor,
+//   u_lightVP(mat4), u_shadowParams (texel, bias, enabled, pcf),
+//   u_impactPosRange, u_impactColorEnergy, u_impactParams,
+//   u_jetPosRange, u_jetColorEnergy, u_jetParams, u_pointShadowMeta.
+// Samplers (allocation order): 0 ground_tex(2D), 1 fire_light_near(3D),
+//   2 fire_light_far(3D), 3 fire_light_vis(3D), 4 shadow_map(2D),
+//   5 point_shadow_map(2D).
+#include <metal_stdlib>
+using namespace metal;
+
+struct GroundVertIn {
+    float4 a_position [[attribute(0)]];
+};
+
+struct GroundBuiltins {
+    float4x4 u_modelview;
+    float4x4 u_projection;
+    float4x4 u_modelviewProjection;
+    float3x3 u_normalMatrix;
+};
+
+struct GroundUniforms {
+    float4 u_cameraPos;
+    float4 u_params;       // x studio, y scorch, zw rock_xz
+    float4 u_flag;         // x gi_gain, y rt_strength, z time, w unused
+    float4 u_moonDir;
+    float4 u_moonColor;
+    float4x4 u_lightVP;
+    float4 u_shadowParams; // x texel, y bias, z enabled, w pcf radius
+    float4 u_impactPosRange;    // xyz position, w range
+    float4 u_impactColorEnergy; // rgb color * energy
+    float4 u_impactParams;      // x attenuation(decay), y specular, z bias, w shadowEnabled
+    float4 u_jetPosRange;
+    float4 u_jetColorEnergy;
+    float4 u_jetParams;         // x attenuation(decay), y specular
+    float4 u_pointShadowMeta;   // x 1/3 atlas-u, y 1/2 atlas-v, z range, w enabled
+};
+
+struct GroundVOut {
+    float4 pos [[position]];
+    float3 world;
+};
+
+vertex GroundVOut vert_main(GroundVertIn in [[stage_in]],
+                            constant GroundBuiltins& B [[buffer(3)]])
+{
+    GroundVOut o;
+    float3 wp = in.a_position.xyz;
+    o.world = wp;
+    float4 clip = B.u_modelviewProjection * float4(wp, 1.0f);
+    clip.z = 0.5f * clip.z + 0.5f * clip.w;
+    o.pos = clip;
+    return o;
+}
+
+static float gSstep(float e0, float e1, float x)
+{
+    float t = clamp((x - e0) / (e1 - e0), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+static float gHeight(float3 c)
+{
+    return dot(c, float3(0.299f, 0.587f, 0.114f));
+}
+
+static float4 gTex3(texture2d<float> t, sampler s, float2 uv)
+{
+    return t.sample(s, float2(uv.x, 1.0f - uv.y), level(0.0f));
+}
+
+static float3 gBumpNormal(float3 pos, float3 n, float h0, float hx, float hy,
+                          float scale, bool front)
+{
+    float2 dh = float2(hx - h0, hy - h0) * scale;
+    float3 sx = dfdx(pos);
+    float3 sy = dfdy(pos);
+    float3 r1 = cross(sy, n);
+    float3 r2 = cross(n, sx);
+    float det = dot(sx, r1) * (front ? 1.0f : -1.0f);
+    float3 grad = sign(det) * (dh.x * r1 + dh.y * r2);
+    return normalize(abs(det) * n - grad);
+}
+
+static float3 gSceneAmbient(float3 n, float studio)
+{
+    const float3 SKY = float3(0.0232f, 0.0356f, 0.0844f);
+    const float3 GROUND = float3(0.0060f, 0.0037f, 0.0030f);
+    const float3 STUDIO = float3(0.480f, 0.552f, 0.686f);
+    float3 hemi = mix(GROUND, SKY, n.y * 0.5f + 0.5f) * (1.1f / 3.14159265f);
+    return hemi + STUDIO * (2.6f / 3.14159265f) * studio;
+}
+
+static float3 gDirectLight(float3 N, float3 V, float3 L, float3 radiance,
+                           float3 albedo, float metallic, float roughness, float ao,
+                           float specAmount)
+{
+    float ndl = max(dot(N, L), 0.0f);
+    if (ndl <= 0.0f) return float3(0.0f);
+    float3 H = normalize(V + L);
+    float ndv = max(dot(N, V), 1.0e-4f);
+    float ndh = max(dot(N, H), 0.0f);
+    float vdh = max(dot(V, H), 0.0f);
+    float a = roughness * roughness;
+    float a2 = a * a;
+    float d = ndh * ndh * (a2 - 1.0f) + 1.0f;
+    float D = a2 / max(3.14159265f * d * d, 1.0e-6f);
+    float r2 = roughness + 1.0f;
+    float k = (r2 * r2) / 8.0f;
+    float G = (ndv / max(ndv * (1.0f - k) + k, 1.0e-5f)) *
+              (ndl / max(ndl * (1.0f - k) + k, 1.0e-5f));
+    float3 F0 = mix(float3(0.04f), albedo, metallic);
+    float3 F = F0 + (float3(1.0f) - F0) * pow(1.0f - vdh, 5.0f);
+    float3 spec = (D * G * F) / max(4.0f * ndv * ndl, 1.0e-4f) * specAmount;
+    // Reference WorldEnv uses Godot light_energy = three_intensity / pi because
+    // Godot diffuse does not divide by pi; keep diffuse unscaled here.
+    float3 diff = albedo * (1.0f - metallic);
+    return (diff + spec) * radiance * ndl * ao;
+}
+
+static float gOmniAttenuation(float dist, float range, float decay)
+{
+    float nd = dist / max(range, 1.0e-4f);
+    nd *= nd;
+    nd *= nd;
+    nd = max(1.0f - nd, 0.0f);
+    nd *= nd;
+    return nd * pow(max(dist, 0.0001f), -decay);
+}
+
+static float gPointShadow(texture2d<float> atlas, sampler smp,
+                          constant GroundUniforms& U, float3 worldPos, float3 N,
+                          float3 lightPos, float range, float bias)
+{
+    if (U.u_pointShadowMeta.w < 0.5f) return 1.0f;
+    float3 rel = worldPos - lightPos;
+    float dist = length(rel);
+    if (dist >= range) return 1.0f;
+    float ax = abs(rel.x), ay = abs(rel.y), az = abs(rel.z);
+    int face = 0;
+    float2 uv = float2(0.5f, 0.5f);
+    if (ax >= ay && ax >= az) {
+        if (rel.x > 0.0f) { face = 0; uv = float2(0.5f * (1.0f + rel.z / ax), 0.5f * (1.0f + rel.y / ax)); }
+        else { face = 1; uv = float2(0.5f * (1.0f - rel.z / ax), 0.5f * (1.0f + rel.y / ax)); }
+    } else if (ay >= ax && ay >= az) {
+        if (rel.y > 0.0f) { face = 2; uv = float2(0.5f * (1.0f - rel.x / ay), 0.5f * (1.0f - rel.z / ay)); }
+        else { face = 3; uv = float2(0.5f * (1.0f - rel.x / ay), 0.5f * (1.0f + rel.z / ay)); }
+    } else {
+        if (rel.z > 0.0f) { face = 4; uv = float2(0.5f * (1.0f - rel.x / az), 0.5f * (1.0f + rel.y / az)); }
+        else { face = 5; uv = float2(0.5f * (1.0f + rel.x / az), 0.5f * (1.0f + rel.y / az)); }
+    }
+    float2 auv = float2((float(face % 3) + uv.x) * U.u_pointShadowMeta.x,
+                        (float(face / 3) + uv.y) * U.u_pointShadowMeta.y);
+    float s = atlas.sample(smp, auv, level(0.0f)).r;
+    float slope = 1.0f + 1.5f * (1.0f - saturate(dot(N, normalize(lightPos - worldPos))));
+    float shadowDist = (dist - bias * slope) / max(range, 1.0e-4f);
+    return (shadowDist <= s) ? 1.0f : 0.0f;
+}
+
+static float3 gFireGi(constant GroundUniforms& U,
+                      texture3d<float> near_t, sampler near_s,
+                      texture3d<float> far_t, sampler far_s,
+                      texture3d<float> vis_t, sampler vis_s,
+                      float3 worldPos, float3 worldNormal)
+{
+    const float3 FIRE_BOX_MIN = float3(-6.0f, 0.0f, -4.0f);
+    const float3 FIRE_BOX_SIZE = float3(16.0f, 8.0f, 8.0f);
+    float3 uvw = (worldPos + worldNormal * 0.35f - FIRE_BOX_MIN) / FIRE_BOX_SIZE;
+    float3 edge = min(uvw, float3(1.0f) - uvw);
+    float inside = smoothstep(-0.02f, 0.06f, min(edge.x, min(edge.y + 0.06f, edge.z)));
+    float3 at = clamp(uvw, float3(0.0f), float3(1.0f));
+    float3 near_light = near_t.sample(near_s, at, level(0.0f)).rgb;
+    float3 far_light = far_t.sample(far_s, at, level(0.0f)).rgb;
+    float vis = mix(1.0f, vis_t.sample(vis_s, at, level(0.0f)).r, U.u_flag.y);
+    return (near_light / (near_light.x * 1.6f + 1.0f) + far_light * 1.6f)
+           * inside * U.u_flag.x * vis;
+}
+
+static float gShadow(constant GroundUniforms& U,
+                     texture2d<float> shadow_map, sampler shadow_smp,
+                     float3 worldPos, float3 N, float3 L)
+{
+    if (U.u_shadowParams.z < 0.5f) return 1.0f;
+    float4 lp = U.u_lightVP * float4(worldPos, 1.0f);
+    if (lp.w <= 1.0e-5f) return 1.0f;
+    float3 ndc = lp.xyz / lp.w;
+    float2 uv = ndc.xy * 0.5f + 0.5f;
+    if (uv.x < 0.0f || uv.x > 1.0f || uv.y < 0.0f || uv.y > 1.0f) return 1.0f;
+    float receiver = ndc.z * 0.5f + 0.5f;
+    float bias = U.u_shadowParams.y * (1.0f + 2.0f * (1.0f - saturate(dot(N, L))));
+    float texel = U.u_shadowParams.x;
+    float sum = 0.0f;
+    const float2 offsets[4] = {float2(-0.5f, -0.5f), float2(0.5f, -0.5f),
+                               float2(-0.5f, 0.5f), float2(0.5f, 0.5f)};
+    for (int i = 0; i < 4; ++i) {
+        float closest = shadow_map.sample(shadow_smp, uv + offsets[i] * texel,
+                                          level(0.0f)).r;
+        sum += (receiver - bias <= closest) ? 1.0f : 0.0f;
+    }
+    return sum * 0.25f;
+}
+
+fragment float4 frag_main(GroundVOut in [[stage_in]],
+                          bool frontFacing [[front_facing]],
+                          constant GroundUniforms& U [[buffer(2)]],
+                          texture2d<float> ground_tex [[texture(0)]],
+                          sampler ground_smp [[sampler(0)]],
+                          texture3d<float> fire_light_near [[texture(1)]],
+                          sampler fire_near_smp [[sampler(1)]],
+                          texture3d<float> fire_light_far [[texture(2)]],
+                          sampler fire_far_smp [[sampler(2)]],
+                          texture3d<float> fire_light_vis [[texture(3)]],
+                          sampler fire_vis_smp [[sampler(3)]],
+                          texture2d<float> shadow_map [[texture(4)]],
+                          sampler shadow_smp [[sampler(4)]],
+                          texture2d<float> point_shadow_map [[texture(5)]],
+                          sampler point_shadow_smp [[sampler(5)]])
+{
+    const float3 FOG_COLOR = float3(0.00213f, 0.00243f, 0.00335f);
+    const float FOG_DENSITY = 0.011f;
+    const float3 UP = float3(0.0f, 1.0f, 0.0f);
+
+    float3 worldPos = in.world;
+    float2 guv = worldPos.xz * 0.22f;
+    float3 ga = gTex3(ground_tex, ground_smp, guv).rgb;
+    float3 gb = gTex3(ground_tex, ground_smp, guv * 0.23f + float2(0.37f, 0.11f)).rgb;
+    float3 gcol = ga * (gb * 1.6f + 0.25f);
+
+    float2 rockXZ = U.u_params.zw;
+    float2 toRock = worldPos.xz - rockXZ;
+    float burnMask = gSstep(6.5f, 1.0f, length(toRock * float2(0.7f, 1.0f))) *
+                     U.u_params.y;
+    float3 albedo = gcol * 0.55f * (1.0f - burnMask * 0.8f);
+    float rough = 0.95f - gHeight(ga) * 0.25f;
+
+    float hA = gHeight(gTex3(ground_tex, ground_smp, guv).rgb) * 0.9f;
+    float hB = gHeight(gTex3(ground_tex, ground_smp,
+                             guv * 0.23f + float2(0.37f, 0.11f)).rgb) * 0.6f;
+    float h0 = hA + hB;
+    float2 guvDx = guv + dfdx(guv);
+    float2 guvDy = guv + dfdy(guv);
+    float hx = gHeight(gTex3(ground_tex, ground_smp, guvDx).rgb) * 0.9f +
+               gHeight(gTex3(ground_tex, ground_smp,
+                             guvDx * 0.23f + float2(0.37f, 0.11f)).rgb) * 0.6f;
+    float hy = gHeight(gTex3(ground_tex, ground_smp, guvDy).rgb) * 0.9f +
+               gHeight(gTex3(ground_tex, ground_smp,
+                             guvDy * 0.23f + float2(0.37f, 0.11f)).rgb) * 0.6f;
+    float3 nLit = gBumpNormal(worldPos, UP, h0, hx, hy, 2.2f, frontFacing);
+
+    float3 V = normalize(U.u_cameraPos.xyz - worldPos);
+    float3 moonL = normalize(U.u_moonDir.xyz);
+    float3 studioL = normalize(float3(6.0f, 12.0f, 14.0f));
+    float studio = U.u_params.x;
+    float3 studioColor = float3(1.0f, 0.956f, 0.902f) * (5.0f / 3.14159265f) * studio;
+    float3 gi = gFireGi(U, fire_light_near, fire_near_smp, fire_light_far,
+                        fire_far_smp, fire_light_vis, fire_vis_smp,
+                        worldPos, UP);
+    float moonShadow = gShadow(U, shadow_map, shadow_smp, worldPos, UP, moonL);
+    float3 col = gi * gcol * 1.4f + albedo * gSceneAmbient(UP, studio);
+    col += gDirectLight(nLit, V, moonL, U.u_moonColor.rgb, albedo, 0.0f, rough, 1.0f, 1.0f) *
+           moonShadow;
+    col += gDirectLight(nLit, V, studioL, studioColor, albedo, 0.0f, rough, 1.0f, 1.0f);
+    {
+        float3 lpos = U.u_impactPosRange.xyz;
+        float3 rel = lpos - worldPos;
+        float dist = length(rel);
+        float atten = gOmniAttenuation(dist, U.u_impactPosRange.w, U.u_impactParams.x);
+        float psh = gPointShadow(point_shadow_map, point_shadow_smp, U, worldPos, nLit,
+                                 lpos, U.u_impactPosRange.w, U.u_impactParams.z);
+        col += gDirectLight(nLit, V, normalize(rel), U.u_impactColorEnergy.rgb * atten * psh,
+                            albedo, 0.0f, rough, 1.0f, U.u_impactParams.y);
+    }
+    {
+        float3 lpos = U.u_jetPosRange.xyz;
+        float3 rel = lpos - worldPos;
+        float dist = length(rel);
+        float atten = gOmniAttenuation(dist, U.u_jetPosRange.w, U.u_jetParams.x);
+        col += gDirectLight(nLit, V, normalize(rel), U.u_jetColorEnergy.rgb * atten,
+                            albedo, 0.0f, rough, 1.0f, U.u_jetParams.y);
+    }
+
+    float dist = length(worldPos - U.u_cameraPos.xyz);
+    float d = dist * FOG_DENSITY;
+    float fog = clamp(1.0f - exp(-d * d), 0.0f, 1.0f);
+    col = mix(col, FOG_COLOR, fog);
+    return float4(max(col, float3(0.0f)), 1.0f);
+}

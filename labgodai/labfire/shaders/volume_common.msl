@@ -1,0 +1,41 @@
+// Shared volume params/accessors (port of inc/volume_common.glslinc).
+// 13 vec4 = 208 bytes, mirrored by labfire::VolumeBlock and contract §6.2.
+
+struct VolumeParams {
+    float4 eye;      // xyz camera position · w = near
+    float4 cam_x;    // right * tan(fov_x/2) · w = far
+    float4 cam_y;    // up * tan(fov_y/2) · w = frame (0..63)
+    float4 cam_z;    // forward · w = raymarch steps
+    float4 box_min;  // xyz · w = LUT_TMAX
+    float4 box_size; // xyz · w = rt_strength
+    float4 look0;    // thickness, edge, flame_body, emit_gain
+    float4 look1;    // front_boost, smoke_albedo, relief, fire_on_smoke
+    float4 look2;    // far_on_smoke, moon_on_smoke, hold_hue, history
+    float4 moon_dir; // xyz
+    float4 post;     // haze, vignette, grain, post_time
+    float4 sizes;    // volume target w,h · full screen w,h
+    float4 lens;     // chroma, streak, soot_tint, smoke phase g
+};
+
+#define THICKNESS      (V.look0.x)
+#define EDGE           (V.look0.y)
+#define FLAME_BODY     (V.look0.z)
+#define EMIT_GAIN      (V.look0.w)
+#define FRONT_BOOST    (V.look1.x)
+#define SMOKE_ALBEDO   (V.look1.y)
+#define RELIEF         (V.look1.z)
+#define FIRE_ON_SMOKE  (V.look1.w)
+#define FAR_ON_SMOKE   (V.look2.x)
+#define MOON_ON_SMOKE  (V.look2.y)
+#define HOLD_HUE       (V.look2.z)
+#define HISTORY        (V.look2.w)
+#define LENS_CHROMA    (V.lens.x)
+#define LENS_STREAK    (V.lens.y)
+#define LENS_SOOT_TINT (V.lens.z)
+#define SMOKE_PHASE_G  (V.lens.w)
+
+inline float volume_sstep(float e0, float e1, float x)
+{
+    float t = clamp((x - e0) / (e1 - e0), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}

@@ -1,0 +1,23 @@
+// Moon shadow precomputed at half resolution (port of light_moon.comp).
+// Slot map: param buffer(1); gas_tex 1/1; dst image 2.
+
+kernel void compute_main(constant SimParams& P [[buffer(1)]],
+                         texture3d<float> gas_tex [[texture(1)]],
+                         sampler gas_smp [[sampler(1)]],
+                         texture3d<float, access::write> dst [[texture(2)]],
+                         uint3 c [[thread_position_in_grid]])
+{
+    uint3 N = uint3(dst.get_width(), dst.get_height(), dst.get_depth());
+    if (any(c >= N)) return;
+    float3 Nf = float3(N);
+    float3 w = (float3(c) + 0.5) / Nf * BOX_SIZE + BOX_MIN;
+
+    const float STEP = 0.42;
+    float tau = 0.0;
+    for (int i = 0; i < 12; ++i) {
+        float3 at = w + MOON_DIR * ((float(i) + 0.7) * STEP);
+        float3 uvw = (at - BOX_MIN) / BOX_SIZE;
+        tau += extinction(gas_tex.sample(gas_smp, uvw, level(0.0)));
+    }
+    dst.write(float4(exp(-tau * STEP * 1.7), 0.0, 0.0, 1.0), c);
+}

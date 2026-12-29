@@ -1,0 +1,49 @@
+// Gas MacCormack correction (port of gas_correct.comp, Selle et al. 2008).
+// Traces back the forward result, measures the error and corrects half of it;
+// clamps to the min/max of the 8 source cells read by the backtrack.
+// Slot map: param buffer(1); far_tex texture/sampler 1; gas_tex 2; tmp_tex 3;
+// vel_tex 4; noise_tex 5; dst image texture 6.
+
+kernel void compute_main(constant SimParams& P [[buffer(1)]],
+                         texture3d<float> far_tex [[texture(1)]],
+                         sampler far_smp [[sampler(1)]],
+                         texture3d<float> gas_tex [[texture(2)]],
+                         sampler gas_smp [[sampler(2)]],
+                         texture3d<float> tmp_tex [[texture(3)]],
+                         sampler tmp_smp [[sampler(3)]],
+                         texture3d<float> vel_tex [[texture(4)]],
+                         sampler vel_smp [[sampler(4)]],
+                         texture3d<float> noise_tex [[texture(5)]],
+                         sampler noise_smp [[sampler(5)]],
+                         texture3d<float, access::write> dst [[texture(6)]],
+                         uint3 c [[thread_position_in_grid]])
+{
+    uint3 Nu = uint3(dst.get_width(), dst.get_height(), dst.get_depth());
+    if (any(c >= Nu)) return;
+    float3 Nf = float3(Nu);
+    float3 uvw = (float3(c) + 0.5) / Nf;
+
+    if (!(far_tex.sample(far_smp, uvw, level(0.0)).a > ACTIVE)) {
+        dst.write(float4(0.0), c);
+        return;
+    }
+
+    float3 from = gas_back(P, noise_tex, noise_smp, vel_tex, vel_smp, uvw);
+    float4 hat = tmp_tex.read(c, 0);
+    float4 bar = tmp_tex.sample(tmp_smp, uvw * 2.0 - from, level(0.0));
+    float4 fixed_value = hat + (gas_tex.read(c, 0) - bar) * 0.5;
+
+    // Limit to the 8 cells the backtrack read so the correction cannot
+    // invent gas.
+    int3 top = int3(Nu) - int3(1);
+    int3 base = int3(floor(from * Nf - 0.5));
+    float4 lo = gas_tex.read(uint3(clamp(base, int3(0), top)), 0);
+    float4 hi = lo;
+    for (int i = 1; i < 8; ++i) {
+        int3 o = int3(i & 1, (i >> 1) & 1, (i >> 2) & 1);
+        float4 s = gas_tex.read(uint3(clamp(base + o, int3(0), top)), 0);
+        lo = min(lo, s);
+        hi = max(hi, s);
+    }
+    dst.write(clamp(fixed_value, lo, hi), c);
+}

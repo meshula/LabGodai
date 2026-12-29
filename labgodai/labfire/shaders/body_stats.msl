@@ -1,0 +1,82 @@
+// Body statistics partials for async CPU readback (port of body_stats.comp).
+// Slot map: BodyParams buffer(1); Static SSBO binding 1 -> buffer(2);
+// base_normal_tex texture 2; state_tex texture 3; Stats SSBO/readback binding 4
+// -> buffer(5).
+
+struct BodyPartial {
+    float4 a;   // sum melt, sum heat, peak heat, best hot score
+    float4 pos; // chosen hot/drip vertex position, w=1 if valid
+    float4 nrm; // base normal of chosen vertex, w=sum burning
+};
+
+inline uint body_hash_u32(uint x)
+{
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+
+kernel void compute_main(constant BodyParams& R [[buffer(1)]],
+                         device const float4* base_jitter [[buffer(2)]],
+                         texture2d<float> base_normal_tex [[texture(2)]],
+                         sampler base_normal_smp [[sampler(2)]],
+                         texture2d<float> state_tex [[texture(3)]],
+                         sampler state_smp [[sampler(3)]],
+                         device BodyPartial* partial [[buffer(5)]],
+                         uint3 gid [[thread_position_in_grid]])
+{
+    uint t = gid.x;
+    if (t >= 64u) return;
+
+    float sumMelt = 0.0f;
+    float sumHeat = 0.0f;
+    float sumBurn = 0.0f;
+    float peak = 0.0f;
+    float best = 0.0f;
+    int bestI = -1;
+
+    for (int i = int(t); i < B_COUNT; i += 64) {
+        float4 bj = base_jitter[i];
+        int part = body_part_of(bj.w);
+        float3 st = state_tex.read(uint2(body_texel_of(i, B_TEX_W)), 0).xyz;
+        float h = st.x;
+        float m = st.y;
+        sumMelt += m;
+        sumHeat += h;
+        sumBurn += st.z;
+        peak = max(peak, h);
+        bool melts = R.part[part * 4 + 1].y < 9.0f;
+        bool burns = R.part[part * 4 + 2].x > 0.0f;
+        bool dripping = melts
+            ? (m > 0.08f && m < 0.9f && h > R.part[part * 4 + 1].y + 0.08f)
+            : (burns && st.z > 0.6f && m > 0.15f && m < 0.95f);
+        if (dripping) {
+            uint hv = body_hash_u32(uint(i) * 2654435761u +
+                                    uint(R.misc2.y) * 40503u);
+            float rnd = float(hv % 997u) / 997.0f;
+            float score = h * body_jitter_of(bj.w) * rnd;
+            if (score > best) {
+                best = score;
+                bestI = i;
+            }
+        }
+    }
+
+    BodyPartial o;
+    o.a = float4(sumMelt, sumHeat, peak, best);
+    o.pos = float4(0.0f);
+    o.nrm = float4(0.0f, 0.0f, 0.0f, sumBurn);
+    if (bestI >= 0) {
+        int2 px = body_texel_of(bestI, B_TEX_W);
+        float3 bn = base_normal_tex.read(uint2(px), 0).xyz;
+        float4 bj = base_jitter[bestI];
+        float melt = state_tex.read(uint2(px), 0).y;
+        o.pos = float4(body_displaced(R, bj.xyz, bn, melt,
+                                      body_part_of(bj.w)), 1.0f);
+        o.nrm = float4(bn, sumBurn);
+    }
+    partial[t] = o;
+}

@@ -1,0 +1,42 @@
+// Point shadow atlas caster (impact OmniLight shadow equivalent): renders one
+// cube face per draw into a 3x2 atlas, writing linear distance/range [0,1].
+// Uniforms (buffer(2), first-set order): u_lightVP, u_model, u_lightPosFar.
+#include <metal_stdlib>
+using namespace metal;
+
+struct ShadowPointVertIn {
+    float4 a_position [[attribute(0)]];
+};
+
+struct ShadowPointUniforms {
+    float4x4 u_lightVP;
+    float4x4 u_model;
+    float4 u_lightPosFar; // xyz light position, w range
+};
+
+struct ShadowPointVOut {
+    float4 pos [[position]];
+    float3 world;
+};
+
+vertex ShadowPointVOut vert_main(ShadowPointVertIn in [[stage_in]],
+                                 constant ShadowPointUniforms& U [[buffer(2)]])
+{
+    ShadowPointVOut o;
+    float4 wp = U.u_model * float4(in.a_position.xyz, 1.0f);
+    float4 clip = U.u_lightVP * wp;
+    clip.z = 0.5f * clip.z + 0.5f * clip.w;
+    o.pos = clip;
+    o.world = wp.xyz;
+    return o;
+}
+
+fragment float4 frag_main(ShadowPointVOut in [[stage_in]],
+                          constant ShadowPointUniforms& U [[buffer(2)]])
+{
+    // Exact per-fragment radial distance (interpolating vertex distances
+    // underestimates/overestimates across large triangles).
+    float dist = length(in.world - U.u_lightPosFar.xyz);
+    float depth = clamp(dist / max(U.u_lightPosFar.w, 1.0e-4f), 0.0f, 1.0f);
+    return float4(depth, 0.0f, 0.0f, 1.0f);
+}

@@ -1,0 +1,65 @@
+// Vorticity confinement (port of vel_confine.comp, Fedkiw et al. 2001) +
+// divergence-free turbulence + gas-weighted viscosity.
+// Slot map: param buffer(1); curl_tex texture/sampler 1; vel_tex 2;
+// gas_tex 3; noise_tex 4; dst image texture 5.
+
+inline int3 near3(int3 c, int3 top, int x, int y, int z)
+{
+    return clamp(c + int3(x, y, z), int3(0), top);
+}
+
+kernel void compute_main(constant SimParams& P [[buffer(1)]],
+                         texture3d<float> curl_tex [[texture(1)]],
+                         sampler curl_smp [[sampler(1)]],
+                         texture3d<float> vel_tex [[texture(2)]],
+                         sampler vel_smp [[sampler(2)]],
+                         texture3d<float> gas_tex [[texture(3)]],
+                         sampler gas_smp [[sampler(3)]],
+                         texture3d<float> noise_tex [[texture(4)]],
+                         sampler noise_smp [[sampler(4)]],
+                         texture3d<float, access::write> dst [[texture(5)]],
+                         uint3 c [[thread_position_in_grid]])
+{
+    uint3 Nu = uint3(dst.get_width(), dst.get_height(), dst.get_depth());
+    if (any(c >= Nu)) return;
+    int3 ci = int3(c);
+    int3 top = int3(Nu) - int3(1);
+    float3 Nf = float3(Nu);
+    float3 uvw = (float3(c) + 0.5) / Nf;
+    float3 w = uvw * BOX_SIZE + BOX_MIN;
+    float h = BOX_SIZE.x / Nf.x;
+
+    float4 wv = curl_tex.read(c, 0);
+    float3 grad = float3(
+        curl_tex.read(uint3(near3(ci, top, 1, 0, 0)), 0).w -
+            curl_tex.read(uint3(near3(ci, top, -1, 0, 0)), 0).w,
+        curl_tex.read(uint3(near3(ci, top, 0, 1, 0)), 0).w -
+            curl_tex.read(uint3(near3(ci, top, 0, -1, 0)), 0).w,
+        curl_tex.read(uint3(near3(ci, top, 0, 0, 1)), 0).w -
+            curl_tex.read(uint3(near3(ci, top, 0, 0, -1)), 0).w);
+    float3 nrm = grad / max(length(grad), 0.0001);
+    float3 force = cross(nrm, wv.xyz) * CONFINE * h;
+
+    float4 gs = gas_tex.sample(gas_smp, uvw, level(0.0));
+    float4 vl = vel_tex.read(c, 0);
+    float t = NTIME;
+    float3 eddies =
+        flow(P, noise_tex, noise_smp, w, 16.0,
+             float3(0.0, t * -0.05, t * 0.03)) +
+        flow(P, noise_tex, noise_smp, w.yzx, 9.0,
+             float3(t * 0.07, 0.0, t * -0.04)) * 0.7;
+    float stir = gs.y + gs.x * 0.3 + length(vl.xyz) * 0.04;
+    float3 shred = eddies * stir * TURBULENCE;
+
+    float3 avg =
+        (vel_tex.read(uint3(near3(ci, top, 1, 0, 0)), 0).xyz +
+         vel_tex.read(uint3(near3(ci, top, -1, 0, 0)), 0).xyz +
+         vel_tex.read(uint3(near3(ci, top, 0, 1, 0)), 0).xyz +
+         vel_tex.read(uint3(near3(ci, top, 0, -1, 0)), 0).xyz +
+         vel_tex.read(uint3(near3(ci, top, 0, 0, 1)), 0).xyz +
+         vel_tex.read(uint3(near3(ci, top, 0, 0, -1)), 0).xyz) / 6.0;
+    float nu = VISCOSITY * (gs.y * 2.0 + 1.0);
+    float blend = clamp(nu * DT * (6.0 / (h * h)), 0.0, 0.8);
+
+    dst.write(float4(mix(vl.xyz, avg, blend) + (force + shred) * DT, vl.w), c);
+}

@@ -1,0 +1,27 @@
+// Gas forward advection (port of gas_forward.comp): RK2 semi-Lagrangian with
+// sub-grid turbulence. Slot map: param buffer(1); far_tex texture/sampler 1;
+// gas_tex 2; vel_tex 3; noise_tex 4; dst image texture 5.
+
+kernel void compute_main(constant SimParams& P [[buffer(1)]],
+                         texture3d<float> far_tex [[texture(1)]],
+                         sampler far_smp [[sampler(1)]],
+                         texture3d<float> gas_tex [[texture(2)]],
+                         sampler gas_smp [[sampler(2)]],
+                         texture3d<float> vel_tex [[texture(3)]],
+                         sampler vel_smp [[sampler(3)]],
+                         texture3d<float> noise_tex [[texture(4)]],
+                         sampler noise_smp [[sampler(4)]],
+                         texture3d<float, access::write> dst [[texture(5)]],
+                         uint3 c [[thread_position_in_grid]])
+{
+    uint3 N = uint3(dst.get_width(), dst.get_height(), dst.get_depth());
+    if (any(c >= N)) return;
+    float3 uvw = (float3(c) + 0.5) / float3(N);
+
+    if (far_tex.sample(far_smp, uvw, level(0.0)).a > ACTIVE) {
+        float3 from = gas_back(P, noise_tex, noise_smp, vel_tex, vel_smp, uvw);
+        dst.write(gas_tex.sample(gas_smp, from, level(0.0)), c);
+    } else {
+        dst.write(float4(0.0), c);
+    }
+}

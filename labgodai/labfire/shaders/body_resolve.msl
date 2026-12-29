@@ -1,0 +1,46 @@
+// Body distance-field resolve (port of shaders/compute/body_resolve.comp).
+// Converts nearest vertex per voxel into FireSim.body_tex:
+//   r signed distance (m, negative inside), g surface heat, b burning, a 0.
+// Sign comes from a top-down column scan crossing the skin where the tangent
+// plane distance is reliable. Slot map: BodyParams buffer(1); Positions SSBO
+// binding 1 -> buffer(2); Seeds binding 2 -> buffer(3); state_tex texture 3;
+// normal_tex texture 4; body_dst image 5.
+
+constant float BODY_NEAR_SKIN = 0.06f;
+constant float BODY_FAR_SKIN = 0.16f;
+
+kernel void compute_main(constant BodyParams& R [[buffer(1)]],
+                         device const float4* cur_pos [[buffer(2)]],
+                         device const int* seeds [[buffer(3)]],
+                         texture2d<float> state_tex [[texture(3)]],
+                         sampler state_smp [[sampler(3)]],
+                         texture2d<float> normal_tex [[texture(4)]],
+                         sampler normal_smp [[sampler(4)]],
+                         texture3d<float, access::write> body_dst [[texture(5)]],
+                         uint3 gid [[thread_position_in_grid]])
+{
+    int2 xz = int2(gid.xy);
+    if (any(xz >= int2(BODY_VOL_RES))) return;
+
+    float state = 1.0f;
+    for (int y = BODY_VOL_RES - 1; y >= 0; --y) {
+        int3 c = int3(xz.x, y, xz.y);
+        int s = seeds[(c.z * BODY_VOL_RES + c.y) * BODY_VOL_RES + c.x];
+        if (B_DONE || s < 0) {
+            body_dst.write(float4(9.0f, 0.0f, 0.0f, 0.0f), uint3(c));
+            continue;
+        }
+        float3 w = B_VOL_MIN + (float3(c) + 0.5f) / float(BODY_VOL_RES) * B_VOL_SIZE;
+        float3 d = w - cur_pos[s].xyz;
+        int2 t = body_texel_of(s, B_TEX_W);
+        float3 n = normal_tex.read(uint2(t), 0).xyz;
+        float plane = dot(d, n);
+        float len = length(d);
+        if (len < BODY_NEAR_SKIN) state = plane < 0.0f ? -1.0f : 1.0f;
+        float far_sign = (state < 0.0f && plane < 0.0f) ? -1.0f : 1.0f;
+        float sd = mix(plane, far_sign * len,
+                       smoothstep(BODY_NEAR_SKIN, BODY_FAR_SKIN, len));
+        float3 st = state_tex.read(uint2(t), 0).xyz;
+        body_dst.write(float4(sd, st.x, st.z, 0.0f), uint3(c));
+    }
+}

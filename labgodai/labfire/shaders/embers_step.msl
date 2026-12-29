@@ -1,0 +1,189 @@
+// GPU embers update (port of shaders/particles/embers.gdshader).
+// Slot map: EmbersParams buffer(1) (binding 0); particle state SSBO binding 1
+// -> buffer(2); vel_tex 2/2; noise_tex 3/3; body_tex 4/4.
+//
+// EmbersParams (10 float4):
+//   v[0] box_min.xyz, sim_dt
+//   v[1] box_size.xyz, frame_seed
+//   v[2] mouth.xyz, fire
+//   v[3] jet_dir.xyz, impact
+//   v[4] rock_center.xyz, glow
+//   v[5] body_extent.xyz, jet_speed
+//   v[6] body_min.xyz, emitter_volume
+//   v[7] body_size.xyz, body_active (0/1)
+//   v[8] rock_radius, body_margin, ember_bounce, ember_friction
+//   v[9] count, 0, 0, 0
+#include <metal_stdlib>
+using namespace metal;
+
+struct EmbersParams {
+    float4 v[10];
+};
+
+// One particle (48 bytes). aux.x = start size random; aux.yzw unused.
+struct EmberParticle {
+    float4 pos_life;  // position xyz, remaining life (CUSTOM.x)
+    float4 vel_total; // velocity xyz, total life (CUSTOM.y)
+    float4 aux;       // size_rnd (CUSTOM.z), padding
+};
+
+static uint embers_pcg(uint v)
+{
+    uint state = v * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+static float embers_rnd(uint index, uint k, uint frame_seed)
+{
+    return float(embers_pcg(index + k + frame_seed)) / 4294967295.0f;
+}
+
+static float3 embers_rnd_dir(uint index, uint k, uint frame_seed)
+{
+    return (float3(embers_rnd(index, k, frame_seed),
+                   embers_rnd(index, k + 1u, frame_seed),
+                   embers_rnd(index, k + 2u, frame_seed)) - 0.5f) * 2.0f;
+}
+
+static float3 embers_norm_or(float3 v, float3 fallback)
+{
+    float l2 = dot(v, v);
+    return l2 > 1.0e-12f ? v * (1.0f / sqrt(l2)) : fallback;
+}
+
+kernel void compute_main(constant EmbersParams& P [[buffer(1)]],
+                         device EmberParticle* particles [[buffer(2)]],
+                         texture3d<float> vel_tex [[texture(2)]],
+                         sampler vel_smp [[sampler(2)]],
+                         texture3d<float> noise_tex [[texture(3)]],
+                         sampler noise_smp [[sampler(3)]],
+                         texture3d<float> body_tex [[texture(4)]],
+                         sampler body_smp [[sampler(4)]],
+                         uint gid [[thread_position_in_grid]])
+{
+    const uint count = uint(P.v[9].x + 0.5f);
+    if (gid >= count) return;
+
+    const float3 box_min = P.v[0].xyz;
+    const float dt = P.v[0].w;
+    const float3 box_size = P.v[1].xyz;
+    const uint frame_seed = uint(P.v[1].w + 0.5f);
+    const float3 mouth = P.v[2].xyz;
+    const float fire = P.v[2].w;
+    const float3 jet_dir = P.v[3].xyz;
+    const float impact = P.v[3].w;
+    const float3 rock_center = P.v[4].xyz;
+    const float glow = P.v[4].w;
+    const float3 body_extent = P.v[5].xyz;
+    const float jet_speed = P.v[5].w;
+    const float3 body_min = P.v[6].xyz;
+    const float emitter_volume = P.v[6].w;
+    const float3 body_size = P.v[7].xyz;
+    const bool body_active = P.v[7].w > 0.5f;
+    const float rock_radius = P.v[8].x;
+    const float body_margin = P.v[8].y;
+    const float ember_bounce = P.v[8].z;
+    const float ember_friction = P.v[8].w;
+
+    EmberParticle part = particles[gid];
+    float3 pos = part.pos_life.xyz;
+    float life = part.pos_life.w;
+    float3 vel = part.vel_total.xyz;
+    float total = part.vel_total.w;
+    const float size_rnd = part.aux.x;
+
+    const uint index = gid;
+    life -= dt;
+
+    if (life <= 0.0f) {
+        // Dead: reborn at the impact, inside the jet, or around the hot body.
+        const float w_impact = impact * 0.55f;
+        const float w_jet = fire * 0.3f;
+        const float w_glow = glow * 0.12f;
+        const float total_w = w_impact + w_jet + w_glow;
+        const float chance = total_w * dt * 1.1f * emitter_volume;
+        if (embers_rnd(index, 12u, frame_seed) < chance) {
+            const float sel = embers_rnd(index, 11u, frame_seed) * total_w;
+            if (sel < w_impact) {
+                const float3 d = embers_norm_or(
+                    embers_rnd_dir(index, 20u, frame_seed) - jet_dir * 1.2f,
+                    float3(0.0f, 1.0f, 0.0f));
+                pos = rock_center + d * (rock_radius * 0.95f * emitter_volume);
+                vel = d * (embers_rnd(index, 24u, frame_seed) * 9.0f + 2.0f) +
+                      float3(0.0f, embers_rnd(index, 25u, frame_seed) * 5.0f, 0.0f) +
+                      jet_dir * 4.0f;
+                total = embers_rnd(index, 26u, frame_seed) * 1.6f + 0.5f;
+            } else if (sel < w_impact + w_jet) {
+                const float along = embers_rnd(index, 30u, frame_seed) * 5.0f;
+                pos = mouth + jet_dir * along +
+                      embers_rnd_dir(index, 31u, frame_seed) *
+                          ((along * 0.12f + 0.15f) * emitter_volume);
+                vel = jet_dir * (jet_speed * (embers_rnd(index, 34u, frame_seed) * 0.5f + 0.35f)) +
+                      embers_rnd_dir(index, 35u, frame_seed) * 3.0f;
+                total = embers_rnd(index, 38u, frame_seed) * 0.9f + 0.35f;
+            } else {
+                const float3 d = embers_norm_or(
+                    embers_rnd_dir(index, 40u, frame_seed),
+                    float3(0.0f, 1.0f, 0.0f));
+                pos = rock_center + d * body_extent * (0.85f * emitter_volume) *
+                                        float3(1.0f, 0.8f, 1.0f);
+                vel = float3(d.x, embers_rnd(index, 43u, frame_seed) * 2.0f + 0.6f, d.z);
+                total = embers_rnd(index, 44u, frame_seed) * 2.4f + 1.0f;
+            }
+            life = total;
+        } else {
+            pos = float3(0.0f, -100.0f, 0.0f);
+            life = 0.0f;
+        }
+    } else {
+        // Alive: dragged by the simulated gas velocity field.
+        const float3 uvw = (pos - box_min) / box_size;
+        const bool inside = all(uvw > float3(0.0f)) && all(uvw < float3(1.0f));
+        const float3 gas = vel_tex.sample(vel_smp, clamp(uvw, float3(0.0f), float3(1.0f)),
+                                          level(0.0f)).xyz * (inside ? 1.0f : 0.0f);
+
+        const float fl = embers_rnd(index, 50u, frame_seed);
+        const float3 flutter =
+            (noise_tex.sample(noise_smp, pos * 0.7f + float3(fl), level(0.0f)).xyz - 0.5f) * 9.0f;
+        vel += (gas - vel) * min(1.0f, dt * 3.2f);
+        vel += (flutter + float3(0.0f, -2.6f, 0.0f)) * dt;
+        pos += vel * dt;
+
+        // Body collision using the signed-distance volume; bounce/friction by material.
+        const float3 buvw = (pos - body_min) / body_size;
+        if (body_active && all(buvw > float3(0.0f)) && all(buvw < float3(1.0f))) {
+            const float sd = body_tex.sample(body_smp, buvw, level(0.0f)).r - body_margin * 0.5f;
+            if (sd < 0.03f) {
+                const float3 e = float3(1.0f / 64.0f);
+                const float3 g = float3(
+                    body_tex.sample(body_smp, buvw + float3(e.x, 0.0f, 0.0f), level(0.0f)).r -
+                        body_tex.sample(body_smp, buvw - float3(e.x, 0.0f, 0.0f), level(0.0f)).r,
+                    body_tex.sample(body_smp, buvw + float3(0.0f, e.y, 0.0f), level(0.0f)).r -
+                        body_tex.sample(body_smp, buvw - float3(0.0f, e.y, 0.0f), level(0.0f)).r,
+                    body_tex.sample(body_smp, buvw + float3(0.0f, 0.0f, e.z), level(0.0f)).r -
+                        body_tex.sample(body_smp, buvw - float3(0.0f, 0.0f, e.z), level(0.0f)).r);
+                const float3 n = length(g) > 1.0e-6f
+                    ? normalize(g)
+                    : embers_norm_or(pos - rock_center, float3(0.0f, 1.0f, 0.0f));
+                pos += n * (0.03f - sd);
+                const float vn = dot(vel, n);
+                if (vn < 0.0f) {
+                    const float3 vt = vel - n * vn;
+                    vel = vt * (1.0f - ember_friction) - n * vn * ember_bounce;
+                }
+            }
+        }
+
+        // Ground bounce loses energy.
+        if (pos.y < 0.03f) {
+            pos.y = 0.03f;
+            vel = float3(vel.x * 0.5f, abs(vel.y) * 0.3f, vel.z * 0.5f);
+        }
+    }
+
+    part.pos_life = float4(pos, life);
+    part.vel_total = float4(vel, total);
+    part.aux = float4(size_rnd, 0.0f, 0.0f, 0.0f);
+    particles[gid] = part;
+}

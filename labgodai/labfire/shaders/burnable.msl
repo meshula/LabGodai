@@ -1,0 +1,567 @@
+// Burnable deformation + appearance (port of spatial/burnable.gdshader +
+// inc/burnable_deform.gdshaderinc + surface/fire_gi helpers).
+// Vertex inputs (LabGL ImmVertex streams):
+//   0 position = rest world position (baked at build)
+//   1 color.r  = (part + 0.5) / 24, color.gb = UV2 (body state texel center)
+//   2 uv       = surface UV for look 1/2 textures
+//   3 normal   = original mesh normal
+// Sampler slots (shared vertex+fragment allocation order):
+//   0 state_tex, 1 normal_tex, 2 base_normal_tex, 3 parts_tex,
+//   4 albedo_tex, 5 normal_map, 6 orm_tex,
+//   7 fire_light_near(3D), 8 fire_light_far(3D), 9 fire_noise(3D),
+//   10 fire_lut(2D), 11 fire_light_vis(3D).
+#include <metal_stdlib>
+using namespace metal;
+
+struct BurnVertIn {
+    float4 a_position [[attribute(0)]];
+    float4 a_color    [[attribute(1)]];
+    float2 a_texcoord [[attribute(2)]];
+    float3 a_normal   [[attribute(3)]];
+    float4 a_tangent  [[attribute(4)]];
+};
+
+struct BurnBuiltins {
+    float4x4 u_modelview;
+    float4x4 u_projection;
+    float4x4 u_modelviewProjection;
+    float3x3 u_normalMatrix;
+};
+
+struct BurnUniforms {
+    float4x4 u_model;        // pose matrix (world rest -> world posed)
+    float4x4 u_poseInv;      // inverse pose (world normal -> rest normal)
+    float4 u_tint;           // rgb tint
+    float4 u_basePoint;      // xyz drip base point
+    float4 u_lookParams;     // x look, y uv_scale, z char_scale, w celsius_per_heat
+    float4 u_deformParams;   // x deform, y erode, z mesh_normals, w fire_time
+    float4 u_flagParams;     // x use_normal_map, y use_orm, z gi_gain, w studio
+    float4 u_fireParams;     // x rt_strength, y melt_point, zw unused
+    float4 u_ignition;       // x ignition_point
+    float4 u_moonDir;        // xyz direction toward moon
+    float4 u_moonColor;      // rgb * energy
+    float4 u_cameraPos;      // xyz world camera position
+    float4x4 u_lightVP;      // moon shadow world -> light clip
+    float4 u_shadowParams;   // x texel, y bias, z enabled, w pcf radius
+    float4 u_impactPosRange;    // xyz position, w range
+    float4 u_impactColorEnergy; // rgb color * energy
+    float4 u_impactParams;      // x attenuation, y specular, z bias, w shadowEnabled
+    float4 u_jetPosRange;
+    float4 u_jetColorEnergy;
+    float4 u_jetParams;         // x attenuation, y specular
+    float4 u_pointShadowMeta;   // x 1/3 atlas-u, y 1/2 atlas-v, z range, w enabled
+};
+
+struct BurnVOut {
+    float4 pos [[position]];
+    float2 uv;
+    float3 vBase;
+    float3 vBaseN;
+    float3 vWorld;
+    float3 vWorldN;
+    float4 vState;
+    float4 vPart;
+};
+
+// Port of inc/burnable_deform.gdshaderinc displaced().
+static float3 burnDisplaced(constant BurnUniforms& U, float3 b, float3 bn, float m)
+{
+    float s = m * m * (3.0f - 2.0f * m);
+    int deform = int(U.u_deformParams.x + 0.5f);
+    float3 base = U.u_basePoint.xyz;
+    if (deform == 1) return b - bn * (U.u_deformParams.y * s);
+    if (deform == 2) {
+        float y = max(0.015f, b.y - (b.y - 0.015f) * s);
+        float2 spread = (b.xz - base.xz) * (1.0f + s * 0.35f);
+        return float3(base.x + spread.x, y, base.z + spread.y);
+    }
+    float k = 1.0f - s * 0.985f;
+    float sag = m * (1.0f - m) * 0.9f;
+    return float3(
+        base.x + (b.x - base.x) * (k + sag * 0.12f),
+        max(0.015f, base.y + (b.y - base.y) * k * (1.0f - sag * 0.55f)),
+        base.z + (b.z - base.z) * (k + sag * 0.12f));
+}
+
+vertex BurnVOut vert_main(BurnVertIn in [[stage_in]],
+                          constant BurnBuiltins& B [[buffer(3)]],
+                          constant BurnUniforms& U [[buffer(2)]],
+                          texture2d<float> state_tex [[texture(0)]],
+                          sampler state_smp [[sampler(0)]],
+                          texture2d<float> normal_tex [[texture(1)]],
+                          sampler normal_smp [[sampler(1)]],
+                          texture2d<float> base_normal_tex [[texture(2)]],
+                          sampler base_normal_smp [[sampler(2)]],
+                          texture2d<float> parts_tex [[texture(3)]],
+                          sampler parts_smp [[sampler(3)]])
+{
+    BurnVOut o;
+    float2 uv2 = in.a_color.gb;
+    float4 st = state_tex.sample(state_smp, uv2, level(0.0f));
+    float3 bn_w = base_normal_tex.sample(base_normal_smp, uv2, level(0.0f)).xyz;
+    float3 cur_w = normal_tex.sample(normal_smp, uv2, level(0.0f)).xyz;
+    float3 bn = (U.u_poseInv * float4(bn_w, 0.0f)).xyz;
+    float3 cur_n = (U.u_poseInv * float4(cur_w, 0.0f)).xyz;
+    int part = int(in.a_color.r * 24.0f);
+    float2 partUv = float2((float(part) + 0.5f) / 24.0f, 0.5f);
+    float4 pv = parts_tex.sample(parts_smp, partUv, level(0.0f));
+
+    float3 base = in.a_position.xyz;
+    float3 rest = burnDisplaced(U, base, bn, st.y);
+    float3 nrm;
+    if (U.u_deformParams.z > 0.5f) nrm = normalize(in.a_normal + (cur_n - bn));
+    else nrm = normalize(cur_n + float3(0.0f, 1.0e-5f, 0.0f));
+
+    float4 clip = B.u_modelviewProjection * float4(rest, 1.0f);
+    clip.z = 0.5f * clip.z + 0.5f * clip.w; // GL [-1,1] -> Metal [0,1]
+    o.pos = clip;
+    o.uv = in.a_texcoord;
+    o.vBase = base;
+    o.vBaseN = bn;
+    o.vState = st;
+    o.vWorld = (U.u_model * float4(rest, 1.0f)).xyz;
+    o.vWorldN = normalize((U.u_model * float4(nrm, 0.0f)).xyz);
+    o.vPart = pv;
+    return o;
+}
+
+// ---------------------------------------------------------------------------
+// Shared material/fire helpers (surface.gdshaderinc + fire_gi.gdshaderinc)
+// ---------------------------------------------------------------------------
+
+static float bSstep(float e0, float e1, float x)
+{
+    float t = clamp((x - e0) / (e1 - e0), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+static float bHeight(float3 c)
+{
+    return dot(c, float3(0.299f, 0.587f, 0.114f));
+}
+
+static float4 bTex3(texture2d<float> t, sampler s, float2 uv)
+{
+    return t.sample(s, float2(uv.x, 1.0f - uv.y), level(0.0f));
+}
+
+static float4 bTriplanar(texture2d<float> t, sampler s, float3 p, float3 n, float scale)
+{
+    float3 w = pow(abs(n), float3(4.0f));
+    w /= max(w.x + w.y + w.z, 1.0e-6f);
+    return bTex3(t, s, p.yz * scale) * w.x +
+           bTex3(t, s, p.xz * scale) * w.y +
+           bTex3(t, s, p.xy * scale) * w.z;
+}
+
+static float3 bBumpNormal(float3 pos, float3 n, float h0, float hx, float hy,
+                          float scale, bool front)
+{
+    float2 dh = float2(hx - h0, hy - h0) * scale;
+    float3 sx = dfdx(pos);
+    float3 sy = dfdy(pos);
+    float3 r1 = cross(sy, n);
+    float3 r2 = cross(n, sx);
+    float det = dot(sx, r1) * (front ? 1.0f : -1.0f);
+    float3 grad = sign(det) * (dh.x * r1 + dh.y * r2);
+    return normalize(abs(det) * n - grad);
+}
+
+static float3 bFireLut(float t, texture3d<float> lut, sampler lut_smp)
+{
+    // The shared fire LUT is a 256x1x1 Field3D (GL_TEXTURE_3D) in LabGL.
+    return lut.sample(lut_smp, float3(t / 2.0f, 0.5f, 0.5f), level(0.0f)).rgb;
+}
+
+static float bFireNoise(float3 p, texture3d<float> noise, sampler noise_smp)
+{
+    return noise.sample(noise_smp, p, level(0.0f)).a;
+}
+
+static float3 bFireGi(constant BurnUniforms& U,
+                      texture3d<float> near_t, sampler near_s,
+                      texture3d<float> far_t, sampler far_s,
+                      texture3d<float> noise_t, sampler noise_s,
+                      texture3d<float> lut_t, sampler lut_s,
+                      texture3d<float> vis_t, sampler vis_s,
+                      float3 worldPos, float3 worldNormal)
+{
+    const float3 FIRE_BOX_MIN = float3(-6.0f, 0.0f, -4.0f);
+    const float3 FIRE_BOX_SIZE = float3(16.0f, 8.0f, 8.0f);
+    float3 uvw = (worldPos + worldNormal * 0.35f - FIRE_BOX_MIN) / FIRE_BOX_SIZE;
+    float3 edge = min(uvw, float3(1.0f) - uvw);
+    float inside = smoothstep(-0.02f, 0.06f, min(edge.x, min(edge.y + 0.06f, edge.z)));
+    float3 at = clamp(uvw, float3(0.0f), float3(1.0f));
+    float3 near_light = near_t.sample(near_s, at, level(0.0f)).rgb;
+    float3 far_light = far_t.sample(far_s, at, level(0.0f)).rgb;
+    float vis = mix(1.0f, vis_t.sample(vis_s, at, level(0.0f)).r, U.u_fireParams.x);
+    return (near_light / (near_light.x * 1.6f + 1.0f) + far_light * 1.6f)
+           * inside * U.u_flagParams.z * vis;
+}
+
+static float bLutT(float heat, float cph)
+{
+    float kelvin = 293.0f + heat * cph;
+    return max(0.0f, (kelvin - 800.0f) / 1100.0f);
+}
+
+static float3 bTemper(float celsius)
+{
+    float3 c = float3(1.0f);
+    c = mix(c, float3(1.25f, 1.0f, 0.55f), bSstep(190.0f, 230.0f, celsius));
+    c = mix(c, float3(0.95f, 0.55f, 0.3f), bSstep(230.0f, 265.0f, celsius));
+    c = mix(c, float3(0.6f, 0.3f, 0.55f), bSstep(265.0f, 290.0f, celsius));
+    c = mix(c, float3(0.3f, 0.45f, 0.95f), bSstep(290.0f, 320.0f, celsius));
+    c = mix(c, float3(0.55f, 0.6f, 0.65f), bSstep(330.0f, 420.0f, celsius));
+    return c;
+}
+
+static float3 bHash3(float3 p)
+{
+    p = float3(dot(p, float3(127.1f, 311.7f, 74.7f)),
+               dot(p, float3(269.5f, 183.3f, 246.1f)),
+               dot(p, float3(113.5f, 271.9f, 124.6f)));
+    return fract(sin(p) * 43758.5453f);
+}
+
+static float2 bCells(float3 p)
+{
+    float3 i = floor(p);
+    float3 fr = fract(p);
+    float f1 = 8.0f;
+    float f2 = 8.0f;
+    for (int z = -1; z <= 1; ++z)
+    for (int y = -1; y <= 1; ++y)
+    for (int x = -1; x <= 1; ++x) {
+        float3 g = float3((float)x, (float)y, (float)z);
+        float3 r = g + bHash3(i + g) - fr;
+        float d = dot(r, r);
+        if (d < f1) { f2 = f1; f1 = d; }
+        else if (d < f2) { f2 = d; }
+    }
+    return float2(sqrt(f1), sqrt(f2));
+}
+
+static float3 bSceneAmbient(float3 n, float studio)
+{
+    const float3 SKY = float3(0.0232f, 0.0356f, 0.0844f);
+    const float3 GROUND = float3(0.0060f, 0.0037f, 0.0030f);
+    const float3 STUDIO = float3(0.480f, 0.552f, 0.686f);
+    float3 hemi = mix(GROUND, SKY, n.y * 0.5f + 0.5f) * (1.1f / 3.14159265f);
+    return hemi + STUDIO * (2.6f / 3.14159265f) * studio;
+}
+
+static float3 bDirectLight(float3 N, float3 V, float3 L, float3 radiance,
+                           float3 albedo, float metallic, float roughness, float ao,
+                           float specAmount)
+{
+    float ndl = max(dot(N, L), 0.0f);
+    if (ndl <= 0.0f) return float3(0.0f);
+    float3 H = normalize(V + L);
+    float ndv = max(dot(N, V), 1.0e-4f);
+    float ndh = max(dot(N, H), 0.0f);
+    float vdh = max(dot(V, H), 0.0f);
+    float a = roughness * roughness;
+    float a2 = a * a;
+    float d = ndh * ndh * (a2 - 1.0f) + 1.0f;
+    float D = a2 / max(3.14159265f * d * d, 1.0e-6f);
+    float r2 = roughness + 1.0f;
+    float k = (r2 * r2) / 8.0f;
+    float G = (ndv / max(ndv * (1.0f - k) + k, 1.0e-5f)) *
+              (ndl / max(ndl * (1.0f - k) + k, 1.0e-5f));
+    float3 F0 = mix(float3(0.04f), albedo, metallic);
+    float3 F = F0 + (float3(1.0f) - F0) * pow(1.0f - vdh, 5.0f);
+    float3 spec = (D * G * F) / max(4.0f * ndv * ndl, 1.0e-4f) * specAmount;
+    // Godot/WorldEnv light energy already folds the 1/pi diffuse convention.
+    float3 diff = albedo * (1.0f - metallic);
+    return (diff + spec) * radiance * ndl * ao;
+}
+
+static float bOmniAttenuation(float dist, float range, float decay)
+{
+    float nd = dist / max(range, 1.0e-4f);
+    nd *= nd;
+    nd *= nd;
+    nd = max(1.0f - nd, 0.0f);
+    nd *= nd;
+    return nd * pow(max(dist, 0.0001f), -decay);
+}
+
+static float bPointShadow(texture2d<float> atlas, sampler smp,
+                          constant BurnUniforms& U, float3 worldPos, float3 N,
+                          float3 lightPos, float range, float bias)
+{
+    if (U.u_pointShadowMeta.w < 0.5f) return 1.0f;
+    float3 rel = worldPos - lightPos;
+    float dist = length(rel);
+    if (dist >= range) return 1.0f;
+    float ax = abs(rel.x), ay = abs(rel.y), az = abs(rel.z);
+    int face = 0;
+    float2 uv = float2(0.5f, 0.5f);
+    if (ax >= ay && ax >= az) {
+        if (rel.x > 0.0f) { face = 0; uv = float2(0.5f * (1.0f + rel.z / ax), 0.5f * (1.0f + rel.y / ax)); }
+        else { face = 1; uv = float2(0.5f * (1.0f - rel.z / ax), 0.5f * (1.0f + rel.y / ax)); }
+    } else if (ay >= ax && ay >= az) {
+        if (rel.y > 0.0f) { face = 2; uv = float2(0.5f * (1.0f - rel.x / ay), 0.5f * (1.0f - rel.z / ay)); }
+        else { face = 3; uv = float2(0.5f * (1.0f - rel.x / ay), 0.5f * (1.0f + rel.z / ay)); }
+    } else {
+        if (rel.z > 0.0f) { face = 4; uv = float2(0.5f * (1.0f - rel.x / az), 0.5f * (1.0f + rel.y / az)); }
+        else { face = 5; uv = float2(0.5f * (1.0f + rel.x / az), 0.5f * (1.0f + rel.y / az)); }
+    }
+    float2 auv = float2((float(face % 3) + uv.x) * U.u_pointShadowMeta.x,
+                        (float(face / 3) + uv.y) * U.u_pointShadowMeta.y);
+    float s = atlas.sample(smp, auv, level(0.0f)).r;
+    float slope = 1.0f + 1.5f * (1.0f - saturate(dot(N, normalize(lightPos - worldPos))));
+    float shadowDist = (dist - bias * slope) / max(range, 1.0e-4f);
+    return (shadowDist <= s) ? 1.0f : 0.0f;
+}
+
+static float3 bPointLights(constant BurnUniforms& U,
+                           texture2d<float> atlas, sampler smp,
+                           float3 worldPos, float3 N, float3 V,
+                           float3 albedo, float metallic, float roughness, float ao)
+{
+    float3 out = float3(0.0f);
+    {
+        float3 lpos = U.u_impactPosRange.xyz;
+        float3 rel = lpos - worldPos;
+        float dist = length(rel);
+        float atten = bOmniAttenuation(dist, U.u_impactPosRange.w, U.u_impactParams.x);
+        float sh = bPointShadow(atlas, smp, U, worldPos, N, lpos,
+                                U.u_impactPosRange.w, U.u_impactParams.z);
+        out += bDirectLight(N, V, normalize(rel), U.u_impactColorEnergy.rgb * atten * sh,
+                            albedo, metallic, roughness, ao, U.u_impactParams.y);
+    }
+    {
+        float3 lpos = U.u_jetPosRange.xyz;
+        float3 rel = lpos - worldPos;
+        float dist = length(rel);
+        float atten = bOmniAttenuation(dist, U.u_jetPosRange.w, U.u_jetParams.x);
+        out += bDirectLight(N, V, normalize(rel), U.u_jetColorEnergy.rgb * atten,
+                            albedo, metallic, roughness, ao, U.u_jetParams.y);
+    }
+    return out;
+}
+
+static float bShadow(constant BurnUniforms& U,
+                     texture2d<float> shadow_map, sampler shadow_smp,
+                     float3 worldPos, float3 N, float3 L)
+{
+    if (U.u_shadowParams.z < 0.5f) return 1.0f;
+    float4 lp = U.u_lightVP * float4(worldPos, 1.0f);
+    if (lp.w <= 1.0e-5f) return 1.0f;
+    float3 ndc = lp.xyz / lp.w;
+    float2 uv = ndc.xy * 0.5f + 0.5f;
+    if (uv.x < 0.0f || uv.x > 1.0f || uv.y < 0.0f || uv.y > 1.0f) return 1.0f;
+    float receiver = ndc.z * 0.5f + 0.5f;
+    float bias = U.u_shadowParams.y * (1.0f + 2.0f * (1.0f - saturate(dot(N, L))));
+    float texel = U.u_shadowParams.x;
+    float sum = 0.0f;
+    const float2 offsets[4] = {float2(-0.5f, -0.5f), float2(0.5f, -0.5f),
+                               float2(-0.5f, 0.5f), float2(0.5f, 0.5f)};
+    for (int i = 0; i < 4; ++i) {
+        float closest = shadow_map.sample(shadow_smp, uv + offsets[i] * texel,
+                                          level(0.0f)).r;
+        sum += (receiver - bias <= closest) ? 1.0f : 0.0f;
+    }
+    return sum * 0.25f;
+}
+
+static float bRockHeight(float3 p, float3 n, texture2d<float> tex, sampler smp)
+{
+    return bHeight(bTriplanar(tex, smp, p, n, 0.42f).rgb) * 0.7f +
+           bHeight(bTriplanar(tex, smp, p, n, 1.7f).rgb) * 0.3f;
+}
+
+static float3 bTangentNormal(float3 worldPos, float3 n, float2 uv, float3 nmap,
+                             float3 worldNormal)
+{
+    float3 dp1 = dfdx(worldPos);
+    float3 dp2 = dfdy(worldPos);
+    float2 duv1 = dfdx(uv);
+    float2 duv2 = dfdy(uv);
+    float3 dp2perp = cross(dp2, n);
+    float3 dp1perp = cross(n, dp1);
+    float3 T = dp2perp * duv1.x + dp1perp * duv2.x;
+    float3 B = dp2perp * duv1.y + dp1perp * duv2.y;
+    float invmax = rsqrt(max(dot(T, T), dot(B, B)) + 1.0e-12f);
+    T *= invmax;
+    B *= invmax;
+    float3 tn = float3(nmap.x * 2.0f - 1.0f, nmap.y * 2.0f - 1.0f,
+                       nmap.z * 2.0f - 1.0f);
+    float3 outN = normalize(T * tn.x + B * tn.y + n * tn.z);
+    (void)worldNormal;
+    return outN;
+}
+
+fragment float4 frag_main(BurnVOut in [[stage_in]],
+                          bool frontFacing [[front_facing]],
+                          constant BurnUniforms& U [[buffer(2)]],
+                          texture2d<float> albedo_tex [[texture(4)]],
+                          sampler albedo_smp [[sampler(4)]],
+                          texture2d<float> normal_map [[texture(5)]],
+                          sampler normal_smp [[sampler(5)]],
+                          texture2d<float> orm_tex [[texture(6)]],
+                          sampler orm_smp [[sampler(6)]],
+                          texture3d<float> fire_light_near [[texture(7)]],
+                          sampler fire_near_smp [[sampler(7)]],
+                          texture3d<float> fire_light_far [[texture(8)]],
+                          sampler fire_far_smp [[sampler(8)]],
+                          texture3d<float> fire_noise [[texture(9)]],
+                          sampler fire_noise_smp [[sampler(9)]],
+                          texture3d<float> fire_lut [[texture(10)]],
+                          sampler fire_lut_smp [[sampler(10)]],
+                          texture3d<float> fire_light_vis [[texture(11)]],
+                          sampler fire_vis_smp [[sampler(11)]],
+                          texture2d<float> shadow_map [[texture(12)]],
+                          sampler shadow_smp [[sampler(12)]],
+                          texture2d<float> point_shadow_map [[texture(13)]],
+                          sampler point_shadow_smp [[sampler(13)]])
+{
+    float heat = in.vState.x;
+    float melt = in.vState.y;
+    float burn = in.vState.z;
+    float peak = in.vState.w;
+    float3 bn = normalize(in.vBaseN);
+    float3 nw = normalize(in.vWorldN);
+    float look = U.u_lookParams.x;
+    float cph = U.u_lookParams.w;
+    float fireTime = U.u_deformParams.w;
+    float3 V = normalize(U.u_cameraPos.xyz - in.vWorld);
+    float3 moonL = normalize(U.u_moonDir.xyz);
+    float3 studioL = normalize(float3(6.0f, 12.0f, 14.0f));
+    float3 studioColor = float3(1.0f, 0.956f, 0.902f) * (5.0f / 3.14159265f) * U.u_flagParams.w;
+    float moonShadow = bShadow(U, shadow_map, shadow_smp, in.vWorld, nw, moonL);
+
+    if (look < 0.5f) {
+        // ---- look 0: stone ----
+        float3 albedo_t = bTriplanar(albedo_tex, albedo_smp, in.vBase, bn, 0.42f).rgb;
+        float3 detail_t = bTriplanar(albedo_tex, albedo_smp, in.vBase, bn, 1.7f).rgb;
+        float height = bHeight(albedo_t) * 0.7f + bHeight(detail_t) * 0.3f;
+        float crack_n = bFireNoise(in.vBase * 0.55f + float3(0.0f, fireTime * 0.012f, 0.0f),
+                                   fire_noise, fire_noise_smp);
+        float fine_n = bFireNoise(in.vBase * 1.9f + float3(fireTime * 0.02f, 0.0f, 0.0f),
+                                  fire_noise, fire_noise_smp);
+        float cracks = bSstep(0.42f, 0.50f, crack_n) * bSstep(0.58f, 0.50f, crack_n);
+        float heat_vis = heat * (0.62f + cracks * 0.5f + (fine_n - 0.5f) * 0.35f +
+                                 (1.0f - height) * 0.25f) + melt * 0.35f;
+        float charred = bSstep(0.05f, 0.5f, heat + melt);
+        float3 albedo = albedo_t * (detail_t * 1.3f + 0.3f) * 0.85f * (1.0f - charred * 0.72f);
+        float rough = mix(0.92f - height * 0.2f, 0.28f, bSstep(0.55f, 1.0f, heat));
+        float bump_scale = mix(3.0f, 0.6f, bSstep(0.6f, 1.0f, heat));
+        float3 dbx = dfdx(in.vBase);
+        float3 dby = dfdy(in.vBase);
+        float hx = bRockHeight(in.vBase + dbx, bn, albedo_tex, albedo_smp);
+        float hy = bRockHeight(in.vBase + dby, bn, albedo_tex, albedo_smp);
+        float3 nLit = bBumpNormal(in.vWorld, nw, height, hx, hy, bump_scale, frontFacing);
+        float3 em = bFireLut(min(heat_vis, 1.05f), fire_lut, fire_lut_smp) * 1.15f
+                  + bFireGi(U, fire_light_near, fire_near_smp, fire_light_far, fire_far_smp,
+                            fire_noise, fire_noise_smp, fire_lut, fire_lut_smp,
+                            fire_light_vis, fire_vis_smp, in.vWorld, nw) * albedo * 1.6f
+                  + albedo * bSceneAmbient(nw, U.u_flagParams.w);
+        float3 col = em
+            + bDirectLight(nLit, V, moonL, U.u_moonColor.rgb, albedo, 0.0f, rough, 1.0f, 1.0f) * moonShadow
+            + bDirectLight(nLit, V, studioL, studioColor, albedo, 0.0f, rough, 1.0f, 1.0f)
+            + bPointLights(U, point_shadow_map, point_shadow_smp, in.vWorld, nLit, V,
+                           albedo, 0.0f, rough, 1.0f);
+        return float4(max(col, float3(0.0f)), 1.0f);
+    }
+
+    if (look > 2.5f) {
+        // ---- look 3: dummy (per-part mean heat colour) ----
+        float seg_c = 20.0f + in.vPart.x * cph;
+        float here_c = 20.0f + heat * cph;
+        float c = mix(seg_c, max(seg_c, here_c), 0.2f);
+        float3 tint = U.u_tint.rgb;
+        float3 col = tint;
+        col = mix(col, float3(0.95f, 0.86f, 0.18f), bSstep(45.0f, 85.0f, c));
+        col = mix(col, float3(1.0f, 0.48f, 0.08f), bSstep(85.0f, 130.0f, c));
+        col = mix(col, float3(0.86f, 0.10f, 0.05f), bSstep(130.0f, 185.0f, c));
+        col = mix(col, float3(0.32f, 0.035f, 0.025f), bSstep(230.0f, 330.0f, c));
+        float rough = mix(0.62f, 0.40f, bSstep(130.0f, 260.0f, c));
+        float flick = bFireNoise(in.vBase * 3.1f +
+                                 float3(0.0f, fireTime * 0.5f, fireTime * 0.3f),
+                                 fire_noise, fire_noise_smp);
+        float3 ember = float3(1.0f, 0.22f, 0.04f) * bSstep(200.0f, 330.0f, c) *
+                       (1.2f + in.vPart.z * flick * 2.5f);
+        float3 em = ember
+                  + col * (0.06f + 0.16f * bSstep(45.0f, 300.0f, c))
+                  + bFireGi(U, fire_light_near, fire_near_smp, fire_light_far, fire_far_smp,
+                            fire_noise, fire_noise_smp, fire_lut, fire_lut_smp,
+                            fire_light_vis, fire_vis_smp, in.vWorld, nw) * col * 1.6f
+                  + col * bSceneAmbient(nw, U.u_flagParams.w);
+        float3 lit = em
+            + bDirectLight(nw, V, moonL, U.u_moonColor.rgb, col, 0.0f, rough, 1.0f, 1.0f) * moonShadow
+            + bDirectLight(nw, V, studioL, studioColor, col, 0.0f, rough, 1.0f, 1.0f)
+            + bPointLights(U, point_shadow_map, point_shadow_smp, in.vWorld, nw, V,
+                           col, 0.0f, rough, 1.0f);
+        return float4(max(lit, float3(0.0f)), 1.0f);
+    }
+
+    // ---- look 1: wood / look 2: iron ----
+    float2 uv = in.uv * U.u_lookParams.y;
+    float3 base = albedo_tex.sample(albedo_smp, uv, level(0.0f)).rgb * U.u_tint.rgb;
+    float3 orm = (U.u_flagParams.y > 0.5f)
+        ? orm_tex.sample(orm_smp, uv, level(0.0f)).rgb : float3(1.0f, 0.8f, 0.0f);
+    float3 nLit = nw;
+    if (U.u_flagParams.x > 0.5f) {
+        float3 nmap = normal_map.sample(normal_smp, uv, level(0.0f)).rgb;
+        nLit = bTangentNormal(in.vWorld, nw, uv, nmap, nw);
+    }
+    float celsius = 20.0f + heat * cph;
+    float peak_c = 20.0f + peak * cph;
+    float3 albedo = base;
+    float rough = orm.g;
+    float metal = orm.b;
+    float3 glow = float3(0.0f);
+    float ignition = U.u_ignition.x;
+
+    if (look < 1.5f) {
+        // ---- look 1: wood ----
+        float2 f = bCells(in.vBase * float3(8.5f, 3.4f, 8.5f) * U.u_lookParams.z);
+        float edge = f.y - f.x;
+        float crack = 1.0f - bSstep(0.03f, 0.14f, edge);
+        float scorch = bSstep(ignition * 0.45f, ignition * 1.05f, peak);
+        float coal = max(scorch, bSstep(0.0f, 0.15f, melt));
+        float ash = bSstep(0.7f, 1.0f, melt);
+        float3 char_col = float3(0.025f, 0.022f, 0.02f) *
+                          (0.7f + bSstep(0.0f, 0.4f, edge) * 0.6f);
+        albedo = mix(base, char_col * (1.0f - crack * 0.7f), coal);
+        albedo = mix(albedo, float3(0.3f, 0.29f, 0.27f) * (1.0f - crack * 0.8f), ash);
+        rough = mix(rough, 0.97f, coal);
+        metal = 0.0f;
+        float flick = bFireNoise(
+            in.vBase * 2.3f * U.u_lookParams.z +
+            float3(0.0f, fireTime * 0.35f, fireTime * 0.2f) * sqrt(U.u_lookParams.z),
+            fire_noise, fire_noise_smp);
+        float ember = burn * crack * (0.35f + flick * 1.1f) * (1.0f - ash * 0.6f);
+        glow = bFireLut(0.3f + ember * 0.25f, fire_lut, fire_lut_smp) * ember * 1.4f
+             + bFireLut(min(bLutT(heat, cph), 0.3f), fire_lut, fire_lut_smp) *
+               coal * (1.0f - crack) * 0.08f;
+    } else {
+        // ---- look 2: iron ----
+        float paint_gone = bSstep(170.0f, 360.0f, peak_c);
+        float3 iron = float3(0.32f, 0.31f, 0.3f) * (0.6f + bHeight(base) * 0.6f);
+        albedo = mix(base, iron, paint_gone * (1.0f - metal * 0.5f)) *
+                 mix(float3(1.0f), bTemper(peak_c), 0.75f);
+        albedo = mix(albedo, float3(0.09f, 0.085f, 0.08f),
+                     bSstep(450.0f, 700.0f, peak_c) * 0.8f);
+        metal = mix(metal, 0.65f, paint_gone);
+        rough = mix(rough, 0.55f, bSstep(400.0f, 800.0f, peak_c));
+        glow = bFireLut(bLutT(heat, cph) + melt * 0.25f, fire_lut, fire_lut_smp) * 1.3f;
+        rough = mix(rough, 0.2f, melt);
+    }
+    float ao = orm.r;
+    float diffuse = 1.0f - metal * 0.8f;
+    float3 em = glow
+              + bFireGi(U, fire_light_near, fire_near_smp, fire_light_far, fire_far_smp,
+                        fire_noise, fire_noise_smp, fire_lut, fire_lut_smp,
+                        fire_light_vis, fire_vis_smp, in.vWorld, nw) * albedo * 1.6f * diffuse
+              + albedo * bSceneAmbient(nw, U.u_flagParams.w) * diffuse;
+    float3 col = em
+        + bDirectLight(nLit, V, moonL, U.u_moonColor.rgb, albedo, metal, rough, ao, 1.0f) * moonShadow
+        + bDirectLight(nLit, V, studioL, studioColor, albedo, metal, rough, ao, 1.0f)
+        + bPointLights(U, point_shadow_map, point_shadow_smp, in.vWorld, nLit, V,
+                       albedo, metal, rough, ao);
+    return float4(max(col, float3(0.0f)), 1.0f);
+}

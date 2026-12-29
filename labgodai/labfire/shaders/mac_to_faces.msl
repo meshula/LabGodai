@@ -1,0 +1,46 @@
+// MAC forces back to faces (port of mac_to_faces.comp): each face gets the
+// average change of its two neighboring cells (center after - center before),
+// added to the advected face velocity. Faces touching solid and the floor face
+// are zeroed. Slot map: param buffer(1); face_tex texture/sampler 1;
+// before_tex 2; after_tex 3; body_tex 4; dst image texture 5.
+
+kernel void compute_main(constant SimParams& P [[buffer(1)]],
+                         texture3d<float> face_tex [[texture(1)]],
+                         sampler face_smp [[sampler(1)]],
+                         texture3d<float> before_tex [[texture(2)]],
+                         sampler before_smp [[sampler(2)]],
+                         texture3d<float> after_tex [[texture(3)]],
+                         sampler after_smp [[sampler(3)]],
+                         texture3d<float> body_tex [[texture(4)]],
+                         sampler body_smp [[sampler(4)]],
+                         texture3d<float, access::write> dst [[texture(5)]],
+                         uint3 c [[thread_position_in_grid]])
+{
+    uint3 Nu = uint3(dst.get_width(), dst.get_height(), dst.get_depth());
+    if (any(c >= Nu)) return;
+    int3 ci = int3(c);
+    float h = BOX_SIZE.x / float(Nu.x);
+    float3 w = (float3(c) + 0.5) / float3(Nu) * BOX_SIZE + BOX_MIN;
+
+    float4 after = after_tex.read(c, 0);
+    float3 d_me = after.xyz - before_tex.read(c, 0).xyz;
+    int3 cx = max(ci - int3(1, 0, 0), int3(0));
+    int3 cy = max(ci - int3(0, 1, 0), int3(0));
+    int3 cz = max(ci - int3(0, 0, 1), int3(0));
+    float dx = after_tex.read(uint3(cx), 0).x - before_tex.read(uint3(cx), 0).x;
+    float dy = after_tex.read(uint3(cy), 0).y - before_tex.read(uint3(cy), 0).y;
+    float dz = after_tex.read(uint3(cz), 0).z - before_tex.read(uint3(cz), 0).z;
+
+    float3 face = face_tex.read(c, 0).xyz + 0.5 * (d_me + float3(dx, dy, dz));
+
+    bool solid = body_sd(P, body_tex, body_smp, w) < 0.0;
+    if (solid || body_sd(P, body_tex, body_smp, w - float3(h, 0.0, 0.0)) < 0.0)
+        face.x = 0.0;
+    if (solid || body_sd(P, body_tex, body_smp, w - float3(0.0, h, 0.0)) < 0.0 ||
+        ci.y == 0)
+        face.y = 0.0;
+    if (solid || body_sd(P, body_tex, body_smp, w - float3(0.0, 0.0, h)) < 0.0)
+        face.z = 0.0;
+
+    dst.write(float4(face, after.w), c);
+}

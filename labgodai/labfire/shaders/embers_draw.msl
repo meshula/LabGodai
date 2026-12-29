@@ -1,0 +1,98 @@
+// Ember billboard draw (port of shaders/spatial/ember_draw.gdshader).
+// Instanced additive camera-facing quads: vert_instanced_main reads one
+// particle from the state buffer at buffer(1) (pointed there through
+// lglInstanceTransformsBuffer), builds a screen-facing quad from the camera
+// right/up uniforms and the per-particle size/fade, and the fragment samples
+// the blackbody LUT (3D 256x1x1 Field3D) for HDR emission.
+#include <metal_stdlib>
+using namespace metal;
+
+struct EmbersVertIn {
+    float4 a_position [[attribute(0)]];
+    float2 a_texcoord [[attribute(2)]];
+};
+
+struct EmbersBuiltins {
+    float4x4 u_modelview;
+    float4x4 u_projection;
+    float4x4 u_modelviewProjection;
+    float3x3 u_normalMatrix;
+};
+
+struct EmbersDrawUniforms {
+    float4 u_camRight; // xyz world camera right
+    float4 u_camUp;    // xyz world camera up
+};
+
+struct EmbersDrawParticle {
+    float4 pos_life;
+    float4 vel_total;
+    float4 aux;
+};
+
+struct EmbersVOut {
+    float4 pos [[position]];
+    float2 uv;
+    float life;
+};
+
+static EmbersVOut embers_billboard(EmbersVertIn in,
+                                   EmbersDrawParticle p,
+                                   constant EmbersDrawUniforms& U,
+                                   constant EmbersBuiltins& B)
+{
+    EmbersVOut o;
+    const float life_frac = clamp(p.pos_life.w / max(p.vel_total.w, 0.001f), 0.0f, 1.0f);
+    const float size_rnd = p.aux.x;
+    const float fade = smoothstep(0.0f, 0.25f, life_frac);
+    const float size = (size_rnd * size_rnd * 0.034f + 0.011f) * fade;
+    const float3 world = p.pos_life.xyz +
+                         U.u_camRight.xyz * (in.a_position.x * size) +
+                         U.u_camUp.xyz * (in.a_position.y * size);
+    float4 clip = B.u_modelviewProjection * float4(world, 1.0f);
+    clip.z = 0.5f * clip.z + 0.5f * clip.w; // GL [-1,1] -> Metal [0,1]
+    o.pos = clip;
+    o.uv = in.a_texcoord;
+    o.life = life_frac;
+    return o;
+}
+
+vertex EmbersVOut vert_instanced_main(EmbersVertIn in [[stage_in]],
+                                      constant EmbersDrawParticle* particles [[buffer(1)]],
+                                      constant EmbersDrawUniforms& U [[buffer(2)]],
+                                      constant EmbersBuiltins& B [[buffer(3)]],
+                                      uint iid [[instance_id]])
+{
+    return embers_billboard(in, particles[iid], U, B);
+}
+
+// Required by LabGL's alien pipeline (vert_main must exist); unused.
+vertex EmbersVOut vert_main(EmbersVertIn in [[stage_in]])
+{
+    EmbersVOut o;
+    o.pos = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    o.uv = in.a_texcoord;
+    o.life = 0.0f;
+    return o;
+}
+
+static float embers_sstep(float e0, float e1, float x)
+{
+    const float t = clamp((x - e0) / (e1 - e0), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+fragment float4 frag_main(EmbersVOut in [[stage_in]],
+                          constant EmbersDrawUniforms& U [[buffer(2)]],
+                          texture3d<float> fire_lut [[texture(0)]],
+                          sampler lut_smp [[sampler(0)]])
+{
+    (void)U;
+    const float core = embers_sstep(0.5f, 0.0f, length(in.uv - 0.5f));
+    const float temp = in.life * 0.75f + 0.55f;
+    const float3 lut = fire_lut.sample(lut_smp, float3(temp * 0.5f, 0.5f, 0.5f),
+                                       level(0.0f)).rgb;
+    const float3 albedo = lut * 4.0f * core * core;
+    // blend_add in the reference is SRC_ALPHA/ONE: output alpha=core.
+    return float4(albedo, core);
+}

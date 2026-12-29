@@ -1,0 +1,37 @@
+// Near fire light diffusion at quarter resolution (port of light_diffuse.comp):
+// emission diffuses like heat and darkens through soot; alpha carries
+// presence. Slot map: source_tex 0/0 (lightSrc); src 1/1 (light); dst image 2.
+// No parameter block.
+
+kernel void compute_main(texture3d<float> source_tex [[texture(0)]],
+                         sampler source_smp [[sampler(0)]],
+                         texture3d<float> src [[texture(1)]],
+                         sampler src_smp [[sampler(1)]],
+                         texture3d<float, access::write> dst [[texture(2)]],
+                         uint3 c [[thread_position_in_grid]])
+{
+    uint3 Nu = uint3(dst.get_width(), dst.get_height(), dst.get_depth());
+    if (any(c >= Nu)) return;
+    int3 ci = int3(c);
+    int3 top = int3(Nu) - int3(1);
+    const float3 FIRE_TINT = float3(1.0, 0.3, 0.045);
+
+    float4 e = source_tex.read(c, 0);
+    int3 p;
+    float3 avg;
+    p = clamp(ci + int3(1, 0, 0), int3(0), top);
+    avg = src.read(uint3(p), 0).xyz;
+    p = clamp(ci + int3(-1, 0, 0), int3(0), top);
+    avg += src.read(uint3(p), 0).xyz;
+    p = clamp(ci + int3(0, 1, 0), int3(0), top);
+    avg += src.read(uint3(p), 0).xyz;
+    p = clamp(ci + int3(0, -1, 0), int3(0), top);
+    avg += src.read(uint3(p), 0).xyz;
+    p = clamp(ci + int3(0, 0, 1), int3(0), top);
+    avg += src.read(uint3(p), 0).xyz;
+    p = clamp(ci + int3(0, 0, -1), int3(0), top);
+    avg += src.read(uint3(p), 0).xyz;
+    avg /= 6.0;
+
+    dst.write(float4(FIRE_TINT * e.x + avg * e.y, e.w), c);
+}

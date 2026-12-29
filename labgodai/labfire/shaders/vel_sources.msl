@@ -1,0 +1,70 @@
+// Velocity sources (port of vel_sources.comp): jet, buoyancy, exhale, wind,
+// drag, push, body skin bounce/wrap, open-face sponge and advective clamp.
+// xyz velocity (m/s) · w gas expansion rate.
+// Slot map: param buffer(1); vel_tex texture/sampler 1; gas_tex 2;
+// noise_tex 3; body_tex 4; dst image texture 5.
+
+kernel void compute_main(constant SimParams& P [[buffer(1)]],
+                         texture3d<float> vel_tex [[texture(1)]],
+                         sampler vel_smp [[sampler(1)]],
+                         texture3d<float> gas_tex [[texture(2)]],
+                         sampler gas_smp [[sampler(2)]],
+                         texture3d<float> noise_tex [[texture(3)]],
+                         sampler noise_smp [[sampler(3)]],
+                         texture3d<float> body_tex [[texture(4)]],
+                         sampler body_smp [[sampler(4)]],
+                         texture3d<float, access::write> dst [[texture(5)]],
+                         uint3 c [[thread_position_in_grid]])
+{
+    uint3 Nu = uint3(dst.get_width(), dst.get_height(), dst.get_depth());
+    if (any(c >= Nu)) return;
+    float3 Nf = float3(Nu);
+    float3 uvw = (float3(c) + 0.5) / Nf;
+    float3 w = uvw * BOX_SIZE + BOX_MIN;
+    float h = BOX_SIZE.x / Nf.x;
+
+    float3 vl = vel_tex.read(c, 0).xyz;
+    float4 gs = gas_tex.sample(gas_smp, uvw, level(0.0));
+
+    BeamResult beam = beam_at(P, noise_tex, noise_smp, w);
+    float core = beam.core;
+    // Behind the target the jet does not push air (see jet_clear).
+    if (core > 0.0) core *= jet_clear(P, body_tex, body_smp, w);
+    vl = mix(vl, JET_DIR * JET_SPEED, core * 0.92);
+
+    vl.y += (BUOYANCY * gs.y - WEIGHT * gs.x) * DT;
+
+    // Slow forward/upward exhale near the mouth after the breath stops.
+    float3 dm = w - (MOUTH + JET_DIR * 0.2);
+    float exhale = exp(-dot(dm, dm) / (0.3 * 0.3)) *
+                   min(MOUTH_SMOKE * 2.0, 1.0);
+    vl = mix(vl, JET_DIR * 0.9 + float3(0.0, 0.7, 0.0), exhale * 0.85);
+
+    // Air relaxes toward a gentle wind along the breath.
+    float3 wind = WIND_DIR * WIND;
+    vl = mix(wind, vl, exp(-DRAG * DT));
+    // One-way push: whatever lags or comes back against the dragon is carried
+    // forward.
+    float lag = max(WIND - dot(vl, WIND_DIR), 0.0);
+    vl += WIND_DIR * lag * (1.0 - exp(-PUSH * DT));
+
+    // Body skin: remove the inward component (bounce part reflects outward)
+    // and pull the flames lightly around it.
+    float sd = body_sd(P, body_tex, body_smp, w);
+    float skin = 1.0 - sstep(0.0, 0.5 * BODY_SCALE, sd);
+    if (skin > 0.0) {
+        float3 nrm = body_normal(P, body_tex, body_smp, w);
+        vl -= nrm * min(dot(vl, nrm), 0.0) * skin * (1.0 + BODY_BOUNCE);
+        vl -= nrm * skin * WRAP * DT * IMPACT;
+    }
+
+    // Open faces relax toward wind, not zero.
+    vl = mix(wind, vl, sponge(P, uvw) * 0.15 + 0.85);
+
+    // Advection step below 6 gas cells: stable when the jet hits the rock.
+    float vmax = (h / 2.0) * 6.0 * 60.0;
+    float speed = max(length(vl), 0.001);
+    float keep = sstep(-0.05 * BODY_SCALE, 0.05 * BODY_SCALE, sd);
+    float scale = (min(speed, vmax) / speed) * keep;
+    dst.write(float4(vl * scale, gs.w * EXPANSION * keep), c);
+}

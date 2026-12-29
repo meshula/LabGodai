@@ -1,0 +1,36 @@
+// Body jump flooding (port of shaders/compute/body_jfa.comp).
+// Compiled once per STEP = 32,16,8,4,2,1,1. Each voxel checks its 26
+// neighbours at +/-STEP and keeps the closest known vertex seed.
+// Slot map: BodyParams buffer(1); Positions SSBO binding 1 -> buffer(2);
+// SeedsSrc binding 2 -> buffer(3); SeedsDst binding 3 -> buffer(4).
+
+kernel void compute_main(constant BodyParams& R [[buffer(1)]],
+                         device const float4* cur_pos [[buffer(2)]],
+                         device const int* src [[buffer(3)]],
+                         device int* dst [[buffer(4)]],
+                         uint3 gid [[thread_position_in_grid]])
+{
+    int3 c = int3(gid);
+    if (any(c >= int3(BODY_VOL_RES))) return;
+    float3 w = B_VOL_MIN + (float3(c) + 0.5f) / float(BODY_VOL_RES) * B_VOL_SIZE;
+
+    int best = -1;
+    float best_d = 1.0e30f;
+    for (int z = -1; z <= 1; ++z) {
+        for (int y = -1; y <= 1; ++y) {
+            for (int x = -1; x <= 1; ++x) {
+                int3 q = c + int3(x, y, z) * BODY_JFA_STEP;
+                if (any(q < int3(0)) || any(q >= int3(BODY_VOL_RES))) continue;
+                int s = src[(q.z * BODY_VOL_RES + q.y) * BODY_VOL_RES + q.x];
+                if (s < 0) continue;
+                float3 d = cur_pos[s].xyz - w;
+                float dd = dot(d, d);
+                if (dd < best_d) {
+                    best_d = dd;
+                    best = s;
+                }
+            }
+        }
+    }
+    dst[(c.z * BODY_VOL_RES + c.y) * BODY_VOL_RES + c.x] = best;
+}

@@ -1,0 +1,70 @@
+// Volume composite (port of shaders/compute/volume_composite.comp):
+// heat-haze refraction, soot transmission spectrum, anamorphic streak,
+// chromatic aberration, vignette and grain into HDR composite.
+// Slot map: params buffer(1); sceneCopy 0/0; resolved volume 1/1; noise 2/2
+// (3D linear repeat); streak 3/3; dst image 4 (2D RGBA16F).
+constant float3 kSootSpectrum = float3(0.86f, 1.0f, 1.22f);
+
+inline float3 composite_shade(constant VolumeParams& V,
+                              texture2d<float> scene_tex, sampler scene_smp,
+                              texture2d<float> vol_tex, sampler vol_smp,
+                              texture3d<float> noise_tex, sampler noise_smp,
+                              float2 uv, float aspect)
+{
+    float time = V.post.w;
+    float4 vol = vol_tex.sample(vol_smp, uv, level(0.0));
+    float2 haze_noise = noise_tex.sample(noise_smp,
+        float3(uv * float2(aspect, 1.0f) * 2.6f + float2(0.0f, time * 0.35f),
+               time * 0.23f), level(0.0)).xy - 0.5f;
+    float heat = volume_sstep(0.0f, 0.5f, (1.0f - vol.a) + dot(vol.rgb, float3(0.05f)));
+    float3 background = scene_tex.sample(scene_smp, uv + haze_noise * heat * V.post.x,
+                                         level(0.0)).rgb;
+    float3 through = pow(float3(max(vol.a, 1.0e-5f)),
+                         mix(float3(1.0f), kSootSpectrum, LENS_SOOT_TINT));
+    return background * through + vol.rgb;
+}
+
+kernel void compute_main(constant VolumeParams& V [[buffer(1)]],
+                         texture2d<float> scene_tex [[texture(0)]],
+                         sampler scene_smp [[sampler(0)]],
+                         texture2d<float> vol_tex [[texture(1)]],
+                         sampler vol_smp [[sampler(1)]],
+                         texture3d<float> noise_tex [[texture(2)]],
+                         sampler noise_smp [[sampler(2)]],
+                         texture2d<float> streak_tex [[texture(3)]],
+                         sampler streak_smp [[sampler(3)]],
+                         texture2d<float, access::write> dst [[texture(4)]],
+                         uint3 gid [[thread_position_in_grid]])
+{
+    uint W = dst.get_width();
+    uint H = dst.get_height();
+    if (gid.x >= W || gid.y >= H || gid.z != 0) return;
+    float2 fsize = float2(float(W), float(H));
+    float2 uv = (float2(float(gid.x), float(gid.y)) + 0.5f) / fsize;
+    float aspect = float(W) / float(H);
+    float2 centered = uv - 0.5f;
+    float r2 = dot(centered, centered);
+
+    float3 hdr;
+    float spread = LENS_CHROMA * r2;
+    if (spread > 1.0e-5f) {
+        float3 sr = composite_shade(V, scene_tex, scene_smp, vol_tex, vol_smp,
+                                    noise_tex, noise_smp, uv - centered * spread, aspect);
+        float3 sg = composite_shade(V, scene_tex, scene_smp, vol_tex, vol_smp,
+                                    noise_tex, noise_smp, uv, aspect);
+        float3 sb = composite_shade(V, scene_tex, scene_smp, vol_tex, vol_smp,
+                                    noise_tex, noise_smp, uv + centered * spread, aspect);
+        hdr = float3(sr.r, sg.g, sb.b);
+    } else {
+        hdr = composite_shade(V, scene_tex, scene_smp, vol_tex, vol_smp,
+                              noise_tex, noise_smp, uv, aspect);
+    }
+
+    hdr += streak_tex.sample(streak_smp, uv, level(0.0)).rgb * LENS_STREAK;
+    float vignette = 1.0f - r2 * V.post.y * 1.6f;
+    float3 graded = hdr * vignette;
+    float time = V.post.w;
+    float grain_noise = fract(sin(dot(uv + fract(time), float2(12.9898f, 78.233f))) * 43758.5453f) - 0.5f;
+    graded += (graded + 0.02f) * grain_noise * V.post.z * 4.0f;
+    dst.write(float4(max(graded, float3(0.0f)), 1.0f), uint2(gid.x, gid.y));
+}

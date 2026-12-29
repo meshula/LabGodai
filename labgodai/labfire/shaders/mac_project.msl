@@ -1,0 +1,41 @@
+// MAC pressure projection (port of mac_project.comp): each face loses the
+// pressure gradient between its two cells; faces against solid and the floor
+// face stay zero; box-open faces use outside pressure zero.
+// Slot map: param buffer(1); prs_tex 1/1; rhs_tex 2/2; face_tex 3/3;
+// dst image 4.
+
+kernel void compute_main(constant SimParams& P [[buffer(1)]],
+                         texture3d<float> prs_tex [[texture(1)]],
+                         sampler prs_smp [[sampler(1)]],
+                         texture3d<float> rhs_tex [[texture(2)]],
+                         sampler rhs_smp [[sampler(2)]],
+                         texture3d<float> face_tex [[texture(3)]],
+                         sampler face_smp [[sampler(3)]],
+                         texture3d<float, access::write> dst [[texture(4)]],
+                         uint3 c [[thread_position_in_grid]])
+{
+    uint3 Nu = uint3(dst.get_width(), dst.get_height(), dst.get_depth());
+    if (any(c >= Nu)) return;
+    int3 ci = int3(c);
+    float h = BOX_SIZE.x / float(Nu.x);
+
+    float me = prs_tex.read(c, 0).x;
+    int mask = int(rhs_tex.read(c, 0).y + 0.5);
+    bool solid = (mask & 1) != 0;
+    float4 face = face_tex.read(c, 0);
+
+    float p_x = ci.x == 0 ? 0.0
+                          : prs_tex.read(uint3(ci - int3(1, 0, 0)), 0).x;
+    float p_y = ci.y == 0
+                    ? me
+                    : prs_tex.read(uint3(ci - int3(0, 1, 0)), 0).x;
+    float p_z = ci.z == 0 ? 0.0
+                          : prs_tex.read(uint3(ci - int3(0, 0, 1)), 0).x;
+
+    float u = (solid || (mask & 2) != 0) ? 0.0 : face.x - (me - p_x) / h;
+    float v = (solid || (mask & 8) != 0 || ci.y == 0)
+                  ? 0.0
+                  : face.y - (me - p_y) / h;
+    float w = (solid || (mask & 32) != 0) ? 0.0 : face.z - (me - p_z) / h;
+    dst.write(float4(u, v, w, face.w), c);
+}

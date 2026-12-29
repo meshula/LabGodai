@@ -1,0 +1,20 @@
+// MAC to cell center (port of mac_center.comp): average of the two faces in
+// each axis; the last cell repeats its incoming face. Expansion w is copied.
+// Slot map: face_tex texture/sampler 0; dst image texture 1. No param block.
+
+kernel void compute_main(texture3d<float> face_tex [[texture(0)]],
+                         sampler face_smp [[sampler(0)]],
+                         texture3d<float, access::write> dst [[texture(1)]],
+                         uint3 c [[thread_position_in_grid]])
+{
+    uint3 Nu = uint3(dst.get_width(), dst.get_height(), dst.get_depth());
+    if (any(c >= Nu)) return;
+    int3 ci = int3(c);
+    int3 top = int3(Nu) - int3(1);
+    float4 me = face_tex.read(c, 0);
+    float u1 = face_tex.read(uint3(min(ci + int3(1, 0, 0), top)), 0).x;
+    float v1 = face_tex.read(uint3(min(ci + int3(0, 1, 0), top)), 0).y;
+    float w1 = face_tex.read(uint3(min(ci + int3(0, 0, 1), top)), 0).z;
+    dst.write(float4(0.5 * (me.x + u1), 0.5 * (me.y + v1),
+                     0.5 * (me.z + w1), me.w), c);
+}

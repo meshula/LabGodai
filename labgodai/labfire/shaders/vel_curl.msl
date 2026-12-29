@@ -1,0 +1,26 @@
+// Vorticity (port of vel_curl.comp): xyz = curl vector, w = magnitude.
+// Slot map: param buffer(1); vel_tex texture/sampler 1; dst image texture 2.
+
+kernel void compute_main(constant SimParams& P [[buffer(1)]],
+                         texture3d<float> vel_tex [[texture(1)]],
+                         sampler vel_smp [[sampler(1)]],
+                         texture3d<float, access::write> dst [[texture(2)]],
+                         uint3 c [[thread_position_in_grid]])
+{
+    uint3 Nu = uint3(dst.get_width(), dst.get_height(), dst.get_depth());
+    if (any(c >= Nu)) return;
+    int3 ci = int3(c);
+    int3 top = int3(Nu) - int3(1);
+    float h = BOX_SIZE.x / float(Nu.x);
+    float3 x0 = vel_tex.read(uint3(clamp(ci + int3(-1, 0, 0), int3(0), top)), 0).xyz;
+    float3 x1 = vel_tex.read(uint3(clamp(ci + int3(1, 0, 0), int3(0), top)), 0).xyz;
+    float3 y0 = vel_tex.read(uint3(clamp(ci + int3(0, -1, 0), int3(0), top)), 0).xyz;
+    float3 y1 = vel_tex.read(uint3(clamp(ci + int3(0, 1, 0), int3(0), top)), 0).xyz;
+    float3 z0 = vel_tex.read(uint3(clamp(ci + int3(0, 0, -1), int3(0), top)), 0).xyz;
+    float3 z1 = vel_tex.read(uint3(clamp(ci + int3(0, 0, 1), int3(0), top)), 0).xyz;
+
+    float3 wv = float3((y1.z - y0.z) - (z1.y - z0.y),
+                       (z1.x - z0.x) - (x1.z - x0.z),
+                       (x1.y - x0.y) - (y1.x - y0.x)) / (2.0 * h);
+    dst.write(float4(wv, length(wv)), c);
+}

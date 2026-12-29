@@ -1,0 +1,110 @@
+// Forward lit-geometry shader (t-fire-scene-pipeline).
+// Attribute slots follow LabGL ImmVertex: 0 position, 1 color, 2 texcoord,
+// 3 normal, 4 tangent. Builtins are the LabGL matrix stack values at buffer(3);
+// user material/light uniforms sit at buffer(2) in first-set order.
+#include <metal_stdlib>
+using namespace metal;
+
+struct SceneVertIn {
+    float4 a_position [[attribute(0)]];
+    float4 a_color    [[attribute(1)]];
+    float2 a_texcoord [[attribute(2)]];
+    float3 a_normal   [[attribute(3)]];
+    float4 a_tangent  [[attribute(4)]];
+};
+
+struct SceneBuiltins {
+    float4x4 u_modelview;
+    float4x4 u_projection;
+    float4x4 u_modelviewProjection;
+    float3x3 u_normalMatrix;
+};
+
+struct SceneUniforms {
+    float4 u_baseColor;
+    float4 u_emissive;
+    float4 u_material;     // x metallic, y roughness, zw reserved
+    float4 u_lightDir0;    // xyz view-space direction toward light 0
+    float4 u_lightColor0;  // rgb radiance
+    float4 u_lightDir1;
+    float4 u_lightColor1;
+    float4 u_ambientSky;
+    float4 u_ambientGround;
+};
+
+struct SceneVOut {
+    float4 pos [[position]];
+    float3 normal;
+    float3 viewPos;
+    float3 color;
+};
+
+vertex SceneVOut vert_main(SceneVertIn in [[stage_in]],
+                           constant SceneBuiltins& B [[buffer(3)]])
+{
+    SceneVOut o;
+    float4 pView = B.u_modelview * float4(in.a_position.xyz, 1.0);
+    float4 clip = B.u_modelviewProjection * float4(in.a_position.xyz, 1.0);
+    // GL projection clip z is [-1, 1]; Metal clip z is [0, 1].
+    clip.z = 0.5 * clip.z + 0.5 * clip.w;
+    o.pos = clip;
+    o.normal = normalize(B.u_normalMatrix * in.a_normal);
+    o.viewPos = pView.xyz;
+    o.color = in.a_color.rgb;
+    return o;
+}
+
+static float sceneD_GGX(float NdotH, float roughness)
+{
+    float a = roughness * roughness;
+    float a2 = a * a;
+    float d = NdotH * NdotH * (a2 - 1.0) + 1.0;
+    return a2 / max(3.14159265 * d * d, 1.0e-6);
+}
+
+static float sceneG1(float NdotX, float roughness)
+{
+    float r = roughness + 1.0;
+    float k = (r * r) / 8.0;
+    return NdotX / max(NdotX * (1.0 - k) + k, 1.0e-5);
+}
+
+static float3 sceneLight(float3 N, float3 V, float3 L, float3 radiance,
+                         float3 base, float3 F0, float metallic, float roughness)
+{
+    float NdotL = max(dot(N, L), 0.0);
+    if (NdotL <= 0.0) return float3(0.0);
+    float3 H = normalize(V + L);
+    float NdotV = max(dot(N, V), 1.0e-4);
+    float NdotH = max(dot(N, H), 0.0);
+    float VdotH = max(dot(V, H), 0.0);
+
+    float D = sceneD_GGX(NdotH, roughness);
+    float G = sceneG1(NdotV, roughness) * sceneG1(NdotL, roughness);
+    float3 F = F0 + (float3(1.0) - F0) * pow(1.0 - VdotH, 5.0);
+
+    float3 spec = (D * G * F) / max(4.0 * NdotV * NdotL, 1.0e-4);
+    float3 diffuse = base * (1.0 - metallic) / 3.14159265;
+    return (diffuse + spec) * radiance * NdotL;
+}
+
+fragment float4 frag_main(SceneVOut in [[stage_in]],
+                          constant SceneUniforms& U [[buffer(2)]])
+{
+    float3 N = normalize(in.normal);
+    if (!(dot(N, N) > 0.0)) N = float3(0.0, 0.0, 1.0);
+    float3 V = normalize(-in.viewPos);
+    float3 base = U.u_baseColor.rgb * in.color;
+    float metallic = clamp(U.u_material.x, 0.0, 1.0);
+    float roughness = clamp(U.u_material.y, 0.04, 1.0);
+    float3 F0 = mix(float3(0.04), base, metallic);
+
+    float3 lo = sceneLight(N, V, normalize(U.u_lightDir0.xyz), U.u_lightColor0.rgb,
+                           base, F0, metallic, roughness);
+    lo += sceneLight(N, V, normalize(U.u_lightDir1.xyz), U.u_lightColor1.rgb,
+                     base, F0, metallic, roughness);
+    float3 ambient = mix(U.u_ambientGround.rgb, U.u_ambientSky.rgb,
+                         clamp(N.y * 0.5 + 0.5, 0.0, 1.0));
+    float3 color = lo + ambient * base * (1.0 - metallic) + U.u_emissive.rgb;
+    return float4(max(color, float3(0.0)), 1.0);
+}

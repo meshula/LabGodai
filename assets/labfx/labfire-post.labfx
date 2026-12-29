@@ -1,0 +1,75 @@
+--- labfx version 1.0
+
+name: LabFire HDR post chain
+version: 1.0
+
+--------------------------------------------------------------------------------
+-- LabFire post chain: bridges the LabFire HDR composite (a 2D RGBA16F texture
+-- supplied by the host through the sampler uniform u_hdr_texture) into the
+-- canonical post-processors module, so bloom/glow, auto exposure and AgX/ACES
+-- tonemap come from the shared LabGL/LabFx processors rather than LabFire-local
+-- copies.
+--
+-- Host drives:
+--   u_hdr_texture (sampler2D, GLuint texture name)
+--   gamma, exposure (EV), autoExposure, autoExposureSpeed, frameDelta,
+--   exposureMin, exposureMax, luminanceMin, middleGray, frameIndex,
+--   bloomThreshold, bloomKnee, bloomBlurRadius, bloomLevelWeight,
+--   bloomIntensity, exposureCompensation
+-- and selects AgX/ACES with labfx_runtime_set_pass_tonemap(rt,"post_tonemap",...).
+-- Final LDR output: post_output.tonemap (u8x4 display-encoded).
+--------------------------------------------------------------------------------
+
+buffer: post_source
+  has depth: no
+  textures:
+    [ source, f16x4, scale: 1.0 ]
+
+pass: source
+  draw: quad
+  depth test: never
+  write depth: no
+  clear depth: no
+  clear outputs: no
+  use shader: labfire_hdr_source
+  outputs: post_source [ source ]
+
+import modules/post-processors.labfx
+
+shader: labfire_hdr_source
+  uniforms: [ u_hdr_texture: sampler2D ]
+  varying:  [ texCoord: vec2 ]
+
+  vsh:
+    attributes:
+      [ a_position: vec3 <- position,
+        a_uv: vec2 <- texcoord ]
+
+    source:
+    ```glsl
+void main()
+{
+  var.texCoord = a_uv;
+  gl_Position = vec4(a_position, 1.0);
+}
+    ```
+
+    source msl:
+    ```msl
+var.texCoord = a_uv;
+gl_Position = float4(a_position, 1.0);
+    ```
+
+  fsh:
+    source:
+    ```glsl
+void main()
+{
+  o_source_texture = texture(u_hdr_texture, var.texCoord);
+}
+    ```
+
+    source msl:
+    ```msl
+o_source_texture = texture(u_hdr_texture, var.texCoord);
+    ```

@@ -1,0 +1,70 @@
+// Shared BodyParams layout / helpers for burnable body-field kernels
+// (port of reference shaders/compute/inc/body_common.glslinc, geometry subset).
+// BodyParams is 12 + MAX_PARTS*4 = 108 vec4 = 1728 bytes, bindingIndex 0.
+
+#define BODY_MAX_PARTS 24
+#define BODY_VOL_RES 64
+#define BODY_NB_STRIDE 12
+#define BODY_NB_MAX 10
+#define BODY_TEX_W 256
+
+struct BodyParams {
+    float4 jet;      // xyz jet direction, w impact
+    float4 mouth;    // xyz mouth position, w dt
+    float4 base;     // xyz base point, w time
+    float4 misc;     // x wrap amount, y finish, z vertex count, w TEX_W
+    float4 misc2;    // x done, y tick, z parts, w unused
+    float4 gas_min;
+    float4 gas_size;
+    float4 vol_min;
+    float4 vol_size;
+    float4 pose_x;   // pose matrix rows 0..2, w translation
+    float4 pose_y;
+    float4 pose_z;
+    float4 part[BODY_MAX_PARTS * 4];
+};
+
+#define B_BASE       (R.base.xyz)
+#define B_COUNT      int(R.misc.z)
+#define B_TEX_W      int(R.misc.w)
+#define B_DONE       (R.misc2.x > 0.5)
+#define B_VOL_MIN    (R.vol_min.xyz)
+#define B_VOL_SIZE   (R.vol_size.xyz)
+
+inline int body_part_of(float w)
+{
+    int p = int(floor(w * 0.5f));
+    return clamp(p, 0, BODY_MAX_PARTS - 1);
+}
+
+inline float body_jitter_of(float w)
+{
+    return w - 2.0f * floor(w * 0.5f);
+}
+
+// Same as displaced() in inc/body_common.glslinc / burnable_deform.msl.
+inline float3 body_displaced(constant BodyParams& R, float3 b, float3 bn,
+                             float m, int kp)
+{
+    float s = m * m * (3.0f - 2.0f * m);
+    int deform = int(R.part[kp * 4 + 1].w);
+    if (deform == 1) {
+        return b - bn * (R.part[kp * 4 + 2].w * s);
+    }
+    if (deform == 2) {
+        float y = max(0.015f, b.y - (b.y - 0.015f) * s);
+        float2 spread = (b.xz - B_BASE.xz) * (1.0f + s * 0.35f);
+        return float3(B_BASE.x + spread.x, y, B_BASE.z + spread.y);
+    }
+    float k = 1.0f - s * 0.985f;
+    float sag = m * (1.0f - m) * 0.9f;
+    return float3(
+        B_BASE.x + (b.x - B_BASE.x) * (k + sag * 0.12f),
+        max(0.015f, B_BASE.y + (b.y - B_BASE.y) * k * (1.0f - sag * 0.55f)),
+        B_BASE.z + (b.z - B_BASE.z) * (k + sag * 0.12f));
+}
+
+inline int2 body_texel_of(int i, int texW)
+{
+    return int2(i % texW, i / texW);
+}

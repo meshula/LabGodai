@@ -1,0 +1,17 @@
+// Body rest -> posed static transform (port of shaders/compute/body_pose.comp).
+// Applied when the body rotates (and at build); later kernels read Static.
+// Slot map: BodyParams buffer(1); Rest SSBO binding 1 -> buffer(2);
+// Static SSBO binding 2 -> buffer(3).
+
+kernel void compute_main(constant BodyParams& R [[buffer(1)]],
+                         device const float4* rest [[buffer(2)]],
+                         device float4* base_jitter [[buffer(3)]],
+                         uint3 gid [[thread_position_in_grid]])
+{
+    int i = int(gid.x);
+    if (i >= B_COUNT) return;
+    float4 r = rest[i];
+    float4 p = float4(r.xyz, 1.0f);
+    base_jitter[i] = float4(dot(R.pose_x, p), dot(R.pose_y, p),
+                            dot(R.pose_z, p), r.w);
+}
